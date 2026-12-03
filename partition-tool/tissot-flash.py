@@ -61,6 +61,40 @@ def sha256(path):
     return h.hexdigest()
 
 
+_checked = {}
+
+
+def check_sum(path, strict=False):
+    """Compare path with the SHA256SUMS next to it (as in the release).
+    A listed file that differs is refused; an unlisted one, or a folder
+    without SHA256SUMS, is only reported unless strict. A file that
+    matched is not hashed again in the same run."""
+    path = os.path.abspath(path)
+    st = os.stat(path)
+    key = (path, st.st_size, st.st_mtime)
+    if key in _checked:
+        return
+    name = os.path.basename(path)
+    sums = os.path.join(os.path.dirname(path), 'SHA256SUMS')
+    want = {}
+    if os.path.isfile(sums):
+        want = {l.split()[1].lstrip('*'): l.split()[0].lower() for l in open(sums) if len(l.split()) == 2}
+    if name not in want:
+        msg = f'{name} is not listed in {sums}' if want else f'no SHA256SUMS next to {name}'
+        if strict:
+            raise Fail(msg)
+        say(f'   {msg}: not checked')
+        return
+    if st.st_size > 100 << 20:
+        say(f'   checking {name} ({st.st_size >> 20} MiB)...')
+    got = sha256(path)
+    if got != want[name]:
+        raise Fail(f'{name}: SHA-256 {got} does not match SHA256SUMS '
+                   f'({want[name]}); download it again')
+    say(f'   {name}: SHA-256 matches SHA256SUMS')
+    _checked[key] = True
+
+
 # ---------------------------------------------------------------- layouts
 
 def classify(prim, bk):
@@ -343,6 +377,7 @@ def cmd_backup(ph, a):
 def cmd_boot_recovery(ph, a):
     if not os.path.isfile(a.image):
         raise Fail(f'no file {a.image}')
+    check_sum(a.image)
     if ph.mode() == 'recovery':
         say('Already in recovery.')
         return
@@ -361,13 +396,8 @@ def check_zip(path, layout):
         conf = z.read('layout.conf').decode()
         if f'TARGET={layout}' not in conf.split():
             raise Fail(f'{path} is not the {layout} zip ({conf.strip()})')
-    sums = os.path.join(os.path.dirname(os.path.abspath(path)), 'SHA256SUMS')
-    if os.path.isfile(sums):
-        want = {l.split()[1].lstrip('*'): l.split()[0] for l in open(sums) if len(l.split()) == 2}
-        got = sha256(path)
-        if want.get(os.path.basename(path)) != got:
-            raise Fail(f'{path}: SHA-256 {got} does not match SHA256SUMS')
-        say(f'   {os.path.basename(path)}: SHA-256 matches SHA256SUMS')
+    if os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(path)), 'SHA256SUMS')):
+        check_sum(path, strict=True)
 
 
 def sparse_image(d, name, prim, bk):
@@ -436,6 +466,9 @@ def cmd_install_super(ph, a):
     for f in [a.boot, a.super_empty, a.super, a.zip]:
         if f and not os.path.isfile(f):
             raise Fail(f'no file {f}')
+    for f in [a.boot, a.super_empty, a.super, a.zip]:
+        if f:
+            check_sum(f)
     if bool(a.super_empty) == bool(a.super):
         raise Fail('give exactly one of --super-empty or --super')
     if a.super_empty and not a.zip:
@@ -541,6 +574,7 @@ def sideload(ph, zipf):
 def cmd_sideload(ph, a):
     if not os.path.isfile(a.zip):
         raise Fail(f'no file {a.zip}')
+    check_sum(a.zip)
     sideload(ph, a.zip)
 
 
@@ -608,6 +642,7 @@ def ask_file(what, guess):
         r = input(f'{what}' + (f' [{guess}]' if guess else '') + ': ').strip() or guess
         r = os.path.expanduser(r or '')
         if r and os.path.isfile(r):
+            check_sum(r)
             return os.path.abspath(r)
         say(f'   no such file: {r or "(nothing entered)"}')
 

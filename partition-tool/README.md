@@ -114,9 +114,11 @@ python3 -I tissot-flash.py status                       # after the first boot
 ```
 
 Reading the table needs a root adb shell: a recovery, or Android with root.
-`repartition` refuses unless `--backup` holds the phone's current GPT, checks
-the zip against `SHA256SUMS`, and checks the new table on the PC with
-`gpttool.py check` after the reboot. Commands that write ask you to type
+Every image and zip it uses is checked against the `SHA256SUMS` in the same
+folder, as downloaded from the release; a file that doesn't match is
+refused. `repartition` also refuses unless `--backup` holds the phone's
+current GPT and the zip is listed, and it checks the new table on the PC
+with `gpttool.py check` after the reboot. Commands that write ask you to type
 the layout name (or `wipe`) first; `--dry-run` prints the writes instead.
 `selftest --gpt-dir DIR` classifies every layout built from a GPT dump,
 offline.

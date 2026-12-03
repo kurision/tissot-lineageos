@@ -17,6 +17,12 @@ release-signed builds; OTAs from Settings → Updater → Local update install
 and merge in both slot directions. SELinux is still permissive while the
 last denials are fixed.
 
+**Root:** the kernel is built with [KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next)
+(in `drivers/kernelsu`, `CONFIG_KSU=y`), so root needs no patched boot
+image. Install the KernelSU-Next manager app to grant it; see
+[docs/install.md](docs/install.md#root). Builds are userdebug, so
+`adb root` works as well.
+
 ## Start here
 
 | You want to | Read |

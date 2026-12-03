@@ -219,6 +219,19 @@ Copy the new `lineage-…-tissot.zip` to the phone's `Download` folder, then
 **Settings → System → Updater → ⋮ → Local update**. It installs in the
 background to the other slot; reboot when it asks. Your data stays.
 
+## Root
+
+The kernel has [KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next)
+built in, so there's nothing to flash for root:
+
+1. Install the **KernelSU-Next manager** app (the APK from its
+   [releases](https://github.com/KernelSU-Next/KernelSU-Next/releases)).
+2. Open it. It should say the kernel is working. Grant root to apps from
+   its list, and install modules from it.
+
+Don't flash Magisk or a patched `boot.img` on top: root is already in the
+kernel. OTA updates keep it, because each update brings the same kernel.
+
 ## If something goes wrong
 
 | What you see | What to do |

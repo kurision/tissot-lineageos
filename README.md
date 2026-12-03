@@ -21,6 +21,7 @@ last denials are fixed.
 
 | You want to | Read |
 |---|---|
+| **Install the ROM on your phone** | [docs/install.md](docs/install.md) |
 | Build the ROM | [docs/building.md](docs/building.md) |
 | Repartition your phone for it (required) | [docs/dynamic-partitions.md](docs/dynamic-partitions.md), then [partition-tool/](partition-tool/README.md) |
 | Go back to stock, Treble, 4 GB or reclaim layout | [partition-tool/](partition-tool/README.md) |

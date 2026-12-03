@@ -98,7 +98,30 @@ After writing, it checks:
 If any check fails, it says not to reboot and to restore the backup.
 Otherwise it reboots to recovery.
 
-## Use
+## `tissot-flash.py` (PC side)
+
+A small CLI that drives the steps below over `adb` and `fastboot`. It needs
+Python 3.8+ and platform-tools, and uses the same layouts as the zips and
+tests (`test/gpttool.py`, and `FIXED` from `update-binary`).
+
+```sh
+python3 -I tissot-flash.py detect                       # mode, slot, layout (read-only)
+python3 -I tissot-flash.py backup --out DIR             # GPT, boot, misc, devinfo, persist, modemst1/2, fsg
+python3 -I tissot-flash.py boot-recovery OrangeFox-R12.0-tissot-6.18.img   # RAM only
+python3 -I tissot-flash.py repartition --to super --zip out/tissot-gpt-to-super.zip --backup DIR
+python3 -I tissot-flash.py install-super --boot boot.img --super-empty super_empty.img --zip lineage-….zip
+python3 -I tissot-flash.py status                       # after the first boot
+```
+
+Reading the table needs a root adb shell: a recovery, or Android with root.
+`repartition` refuses unless `--backup` holds the phone's current GPT, checks
+the zip against `SHA256SUMS`, and checks the new table on the PC with
+`gpttool.py check` after the reboot. Commands that write ask you to type
+the layout name (or `wipe`) first; `--dry-run` prints the writes instead.
+`selftest --gpt-dir DIR` classifies every layout built from a GPT dump,
+offline.
+
+## Use by hand
 
 1. **Back up your current GPT first.** It's the only exact way back to the
    table you have now, unique GUIDs included:
@@ -186,9 +209,10 @@ Results on 2026-12-02: **84 passed, 0 failed.**
   | missing system_b | "no system_b partition" |
   | `/dev/mmcblk0`, `/dev/block/mmcblk0`, `/dev/null`, a missing file as test target | refused before opening |
 
-Nothing in the test harness runs as root or touches a block device. The tool
-has not yet been run on a phone. The super zip it generalizes was run on one
-on 2026-12-02.
+Nothing in the test harness runs as root or touches a block device. The
+super zip was run on a phone on 2026-12-02. On 2026-12-03 `tissot-flash.py`
+ran detect, backup and a full `install-super` (wipe-super, sideload, first
+boot) on a phone already in the super layout.
 
 ## Files
 

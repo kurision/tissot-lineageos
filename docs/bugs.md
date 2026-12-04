@@ -24,7 +24,7 @@ phone. **Untested** — I couldn't test it yet (see why).
 |---|---|
 | Boot, display, touch, audio playback, vibration, sensors (42), cameras (3, incl. telephoto) | Working |
 | Wi-Fi client | Working |
-| Wi-Fi hotspot | **Open:** Wi-Fi can't turn back on after the hotspot stops (B1) |
+| Wi-Fi hotspot | Working; after a hotspot, Wi-Fi keeps the hotspot's MAC (**Open**, B12) |
 | Bluetooth | On and scanning; audio untested |
 | GPS | Working with XTRA (fix time not measured) |
 | Camera LED flash / torch | **Open** (B2) |
@@ -39,24 +39,6 @@ phone. **Untested** — I couldn't test it yet (see why).
 ---
 
 ## Open
-
-### B1. Wi-Fi stays off after using the hotspot
-
-- **How it shows:** turn the hotspot on, then off. Wi-Fi won't turn back
-  on; the toggle flips back to off. It stays broken until a reboot.
-- **Cause:** the Wi-Fi driver on 6.18 is upstream `wcn36xx` (mac80211). It
-  has no `change_interface` callback, so mac80211 refuses
-  `NL80211_CMD_SET_INTERFACE` with `-EBUSY` while the interface is up. The
-  hotspot leaves `wlan0` in AP mode. When Wi-Fi starts, the Wi-Fi HAL
-  brings `wlan0` up and only then asks for station mode
-  (`wifi_set_interface_mode`, `hardware/qcom-caf/wlan/qcwcn/wifi_hal/wificonfig.cpp`),
-  which fails. After two failed restarts Android's Wi-Fi self-recovery
-  turns Wi-Fi off.
-- **Workaround (root):**
-  `ip link set wlan0 down; iw dev wlan0 set type managed`, then turn
-  Wi-Fi on. Or reboot.
-- **To do:** take the interface down around the type change: in the HAL's
-  `wifi_set_interface_mode` when the type differs, or in `wcn36xx`.
 
 ### B2. No camera LED flash or torch
 
@@ -161,6 +143,29 @@ phone. **Untested** — I couldn't test it yet (see why).
 - The kernel CI release workflow can't publish (the fix needs the GitHub
   `workflow` token scope).
 
+### B12. Wi-Fi keeps the hotspot's MAC address after a hotspot
+
+- **Status:** Open. Fix tested on the phone with a runtime override; it
+  needs a ROM build (msm8953-common, *uncommitted*).
+- **How it shows:** after a hotspot session, Wi-Fi connects with a random
+  MAC (the hotspot's) instead of the device MAC, even for a network set to
+  use the device MAC. The router sees a new device and hands out a new
+  address. A reboot restores the device MAC.
+- **Cause:** the hotspot runs on `wlan0`, and hotspot MAC randomization
+  (`config_wifi_ap_mac_randomization_supported`, on by default) sets a
+  random MAC on it. With connected MAC randomization off
+  (`config_wifi_connected_mac_randomization_supported`, the default), the
+  framework assumes the station interface still has its factory MAC and
+  never sets it back.
+- **Fix:** turn hotspot MAC randomization off in the msm8953-common Wi-Fi
+  overlay, so the hotspot resets `wlan0` to its factory MAC when it
+  starts. Tested with
+  `cmd wifi force-overlay-config-value bool config_wifi_ap_mac_randomization_supported enabled false`:
+  the hotspot and Wi-Fi afterwards both use `02:00:28:…`, and WPA2
+  completes. Turning connected MAC randomization on also fixes it, but
+  adds MAC changes (each restarts the `wcn36xx` firmware) and randomizes
+  new networks by default.
+
 ---
 
 ## Limitations (by design, documented)
@@ -199,6 +204,9 @@ phone. **Untested** — I couldn't test it yet (see why).
 | ADSP/Wi-Fi firmware loaded too early | started before `/vendor/firmware` was mounted | [msm8953-common ea49f6a](https://github.com/kurision/device_xiaomi_msm8953-common/commit/ea49f6a) |
 | SELinux denials on boot (326 → 0) | many | [msm8953-common a85b09b](https://github.com/kurision/device_xiaomi_msm8953-common/commit/a85b09b)…[93583d0](https://github.com/kurision/device_xiaomi_msm8953-common/commit/93583d0), camera props 6579450 *(local)* |
 | Installer: a corrupt download could be flashed | only the partition zip was checksummed | this repo `dec1b72` |
+| Wi-Fi stayed off after the hotspot (was B1) | `wcn36xx` has no `change_interface`, so mac80211 refused the hotspot-to-station type change with `-EBUSY` while `wlan0` was up; Wi-Fi self-recovery then turned Wi-Fi off | wifi_hal 7bef19d *(local)*, [patches/hardware-qcom-wlan-wifi_hal-busy-station-mode-retry.patch](../patches/hardware-qcom-wlan-wifi_hal-busy-station-mode-retry.patch) |
+| Wi-Fi after a hotspot failed WPA2 ("wrong password") | with an STA+AP combination advertised, the station came back without a firmware restart; EAPOL 2/4 got no TX completion and the router deauthenticated (reason 15) | kernel c961272c1928 *(local)*, tissot ae29bb8 *(local)* |
+| Hotspot failed to start while Wi-Fi was on 5 GHz | the same combination allowed one channel only, but the Wi-Fi HAL dropped that limit | kernel c961272c1928 *(local)*, tissot ae29bb8 *(local)* |
 
 ## How to report a bug
 

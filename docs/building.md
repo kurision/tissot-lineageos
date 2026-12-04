@@ -72,6 +72,7 @@ Apply these after every `repo sync` (each `git apply` from the tree root):
 | [`vendor-lineage-drop-arm64-sigcontext.patch`](../patches/vendor-lineage-drop-arm64-sigcontext.patch) | `vendor/lineage` | 32-bit camera and display code picked up arm64 `asm/sigcontext.h` from the 6.18 headers |
 | [`hardware-qcom-caf-msm8953-display-gralloc-libion-6.18.patch`](../patches/hardware-qcom-caf-msm8953-display-gralloc-libion-6.18.patch) | `hardware/qcom-caf/msm8953/display` | gralloc links libion on 6.18 |
 | [`frameworks-base-hwui-round-partial-update-damage.patch`](../patches/frameworks-base-hwui-round-partial-update-damage.patch) | `frameworks/base` | HWUI rounds partial-update damage to `ro.hwui.damage_align`; fixes MDSS partial-update artifacts |
+| [`hardware-qcom-wlan-wifi_hal-busy-station-mode-retry.patch`](../patches/hardware-qcom-wlan-wifi_hal-busy-station-mode-retry.patch) | `hardware/qcom-caf/wlan` | `wcn36xx` refuses a type change while the interface is up; without this, Wi-Fi stays off after a hotspot |
 | [`build-soong-package-vendor-modules-in-system-vendor.patch`](../patches/build-soong-package-vendor-modules-in-system-vendor.patch) | `build/soong` | only for the old non-super layout (vendor inside system). Not needed on dynpart |
 | [`build-soong-SOONG_BUILD_GOGC.patch`](../patches/build-soong-SOONG_BUILD_GOGC.patch) | `build/soong` | optional: lets `SOONG_BUILD_GOGC` tune soong_build's memory use on small hosts |
 

@@ -1,0 +1,30 @@
+From f65113a5a63d29eb31eb47624fd709695a01d096 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Sat, 5 Dec 2026 21:59:02 +0545
+Subject: [PATCH] fs_mgr: wrap Tissot userdata for Virtual A/B
+
+Tissot uses file-based encryption without metadata encryption. Set up the existing dm-linear userdata wrapper before mounting /data so uncompressed Virtual A/B can map COW files.
+
+Change-Id: I1a6df6e413477f295ff7de59b4f786828f68a33c
+---
+ fs_mgr.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/fs_mgr.cpp b/fs_mgr.cpp
+index de1ba254..34958b95 100644
+--- a/fs_mgr.cpp
++++ b/fs_mgr.cpp
+@@ -1487,7 +1487,12 @@ static void WrapUserdataIfNeeded(FstabEntry* entry, const std::string& actual_bl
+         }
+     }
+ 
+-    if (has_holders) {
++    // Tissot uses FBE without metadata encryption. Uncompressed Virtual A/B
++    // needs a device-mapper layer under /data even before COW images exist.
++    const bool tissot_virtual_ab = android::base::GetProperty("ro.product.vendor.device", "") ==
++                                          "tissot" &&
++                                  android::base::GetBoolProperty("ro.virtual_ab.enabled", false);
++    if (has_holders || tissot_virtual_ab) {
+         WrapUserdata(entry, st.st_rdev, block_device);
+     }
+ }

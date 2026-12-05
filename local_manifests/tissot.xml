@@ -20,6 +20,8 @@
            remote="tissot-github" revision="cnb" />
   <project path="hardware/xiaomi" name="Evolution-X-Devices/hardware_xiaomi"
            remote="tissot-github" revision="cnb" />
+  <project path="hardware/linaro/libpm" name="LineageOS/android_hardware_linaro_libpm"
+           remote="tissot-github" revision="d062161c81d3d2b61b27425c2e39c728eab7f9f0" />
 
   <!-- The ROM build only takes the uapi headers from here. The kernel image
        is built outside it (it needs Rust) and staged with

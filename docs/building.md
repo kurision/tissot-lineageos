@@ -1,7 +1,7 @@
 # Building LineageOS 24 for tissot (6.18 kernel, Virtual A/B)
 
 This is how I build the ROM: LineageOS 24.0 (Android 17), the 6.18 port
-kernel as a prebuilt, dynamic partitions with Virtual A/B compression. Paths
+kernel as a prebuilt, and dynamic partitions with uncompressed Virtual A/B. Paths
 and numbers are from my machine; adjust them to yours. The result is a full OTA zip that installs from recovery, or
 from **Settings → System → Updater → Local update** on an earlier build.
 
@@ -51,6 +51,7 @@ repo sync -c -j8 --no-tags
 | `vendor/xiaomi/msm8953-common` | kurision/vendor_xiaomi_msm8953-common | `lineageos-24` |
 | `vendor/xiaomi/tissot` | Evolution-X-Devices/vendor_xiaomi_tissot | `cnb` |
 | `hardware/xiaomi` | Evolution-X-Devices/hardware_xiaomi | `cnb` |
+| `hardware/linaro/libpm` | LineageOS/android_hardware_linaro_libpm | `d062161c81d3` |
 | `kernel/xiaomi/msm8953` | kurision/tissot-kernel-port | `6.18-lts` (headers only) |
 
 The device trees started from Evolution-X-Devices. Their history shows
@@ -73,6 +74,8 @@ Apply these after every `repo sync` (each `git apply` from the tree root):
 | [`hardware-qcom-caf-msm8953-display-gralloc-libion-6.18.patch`](../patches/hardware-qcom-caf-msm8953-display-gralloc-libion-6.18.patch) | `hardware/qcom-caf/msm8953/display` | gralloc links libion on 6.18 |
 | [`frameworks-base-hwui-round-partial-update-damage.patch`](../patches/frameworks-base-hwui-round-partial-update-damage.patch) | `frameworks/base` | HWUI rounds partial-update damage to `ro.hwui.damage_align`; fixes MDSS partial-update artifacts |
 | [`hardware-qcom-wlan-wifi_hal-busy-station-mode-retry.patch`](../patches/hardware-qcom-wlan-wifi_hal-busy-station-mode-retry.patch) | `hardware/qcom-caf/wlan` | `wcn36xx` refuses a type change while the interface is up; without this, Wi-Fi stays off after a hotspot |
+| [`hardware-linaro-libpm-tissot-thermal.patch`](../patches/hardware-linaro-libpm-tissot-thermal.patch) | `hardware/linaro/libpm` | Subscribe to thermal netlink events and service them alongside Binder calls |
+| [`system-fs-fs_mgr-tissot-userdata-wrapper.patch`](../patches/system-fs-fs_mgr-tissot-userdata-wrapper.patch) | `system/fs/fs_mgr` | Mount Tissot's userdata through the existing dm-linear wrapper so the updater can map uncompressed snapshots |
 | [`build-soong-package-vendor-modules-in-system-vendor.patch`](../patches/build-soong-package-vendor-modules-in-system-vendor.patch) | `build/soong` | only for the old non-super layout (vendor inside system). Not needed on dynpart |
 | [`build-soong-SOONG_BUILD_GOGC.patch`](../patches/build-soong-SOONG_BUILD_GOGC.patch) | `build/soong` | optional: lets `SOONG_BUILD_GOGC` tune soong_build's memory use on small hosts |
 
@@ -162,10 +165,16 @@ performed* in [dynamic-partitions.md](dynamic-partitions.md). In short: boot
 the 6.18 OrangeFox ([release](https://github.com/kurision/tissot-lineageos/releases/latest)) or the ROM's recovery, flash the zip,
 then Format Data.
 
-**Updates:** copy the zip to `/sdcard/Download` and use **Settings → System →
-Updater → Local update**. It installs to the inactive slot as a Virtual A/B
-snapshot. Reboot, and the merge finishes in the background (about 1 minute
-on my phone). `adb shell snapshotctl dump` shows `Update state: merging`, then `none`.
+**Migrating from a compressed Virtual A/B build:** sideload the wrapper build
+in Lineage Recovery. If you use GApps, reboot back into recovery after the ROM
+install and sideload MindTheGapps before booting Android. On an already
+repartitioned phone, this migration was tested without formatting userdata.
+
+**Updates from the wrapper build:** copy the zip to `/sdcard/Download` and use
+**Settings → System → Updater → Local update**. This runs Lineage's add-on
+backup and installs to the inactive slot. After reboot, `adb shell snapshotctl
+dump` shows `Update state: merging`, then `none`. The same-build OTA test
+preserved MindTheGapps and completed the merge.
 
 ## 7. SELinux
 

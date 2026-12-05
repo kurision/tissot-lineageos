@@ -1,0 +1,98 @@
+From a325fcba1eaca7db863f123ecbf09c037dfc6371 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Sat, 5 Dec 2026 21:59:01 +0545
+Subject: [PATCH] thermal: poll binder and thermal notifications together
+
+Subscribe to thermal events after installing callbacks, then poll the binder and thermal netlink fds from the same looper.
+---
+ hal/thermal/src/Thermal.cpp | 13 +++++++------
+ hal/thermal/src/service.cpp | 31 +++++++++++++++++++++++++++++--
+ 2 files changed, 36 insertions(+), 8 deletions(-)
+
+diff --git a/hal/thermal/src/Thermal.cpp b/hal/thermal/src/Thermal.cpp
+index 93ef41d..10207ee 100644
+--- a/hal/thermal/src/Thermal.cpp
++++ b/hal/thermal/src/Thermal.cpp
+@@ -790,12 +790,9 @@ Thermal::Thermal(Looper *looper)
+ 	}
+ 
+ 	/*
+-	 * The Thermal class is inherited from the LibThermal. The
+-	 * constructor of the Libthermal will initialize itself. We
+-	 * can safely set the callback after the initialization of the
+-	 * LibThermal as those are needed when calling the
+-	 * 'thermal_events_handle()' function, so after setting and
+-	 * polling the file descriptor.
++	 * The LibThermal constructor ran thermal_init() with empty ops, and
++	 * thermal_events_init() only subscribes to events whose callbacks are
++	 * set: set them, then initialize the events again below.
+ 	 */
+         m_ops.events.tz_create   = thermalZoneCreate;
+ 	m_ops.events.tz_delete   = thermalZoneDelete;
+@@ -811,6 +808,10 @@ Thermal::Thermal(Looper *looper)
+ 	m_ops.events.cdev_update = cdevUpdate;
+ 	m_ops.events.gov_change  = govChange;
+ 
++	thermal_events_exit(this->m_th);
++	if (thermal_events_init(this->m_th))
++		throw("Failed to initialize the thermal events");
++
+ 	if (!looper->addFd(thermal_events_fd(this->m_th), 0,
+ 			   Looper::EVENT_INPUT, thermalHandleEvent, this))
+ 		throw("Failed to add thermal file descriptor to the mainloop");
+diff --git a/hal/thermal/src/service.cpp b/hal/thermal/src/service.cpp
+index 3df20d7..b0b03d7 100644
+--- a/hal/thermal/src/service.cpp
++++ b/hal/thermal/src/service.cpp
+@@ -52,6 +52,14 @@ static int transportCallback(int fd, __attribute__((unused)) int event,
+ 	return 1;
+ }
+ 
++static int binderCallback(__attribute__((unused)) int fd,
++			  __attribute__((unused)) int event,
++			  __attribute__((unused)) void *data)
++{
++	ABinderProcess_handlePolledCommands();
++	return 1;
++}
++
+ static bool setupTransportCallback(Looper *looper)
+ {
+ 	int fd;
+@@ -93,6 +101,12 @@ int main(int /* argc */, char** /* argv */)
+ 		return shutdown(THERMAL_HAL_INTERNAL_ERROR);
+ 	}
+ 
++	// The constructors throw string literals
++	catch(const char *error) {
++		LOG(ERROR) << "Exception when creating Thermal object error: " << error;
++		return shutdown(THERMAL_HAL_INTERNAL_ERROR);
++	}
++
+ 	//
+ 	// No threads for the transport layer. They are not needed for
+ 	// our purpose.  Furthermore, adding threads will lead us to
+@@ -109,8 +123,21 @@ int main(int /* argc */, char** /* argv */)
+             AServiceManager_addService(thermal->asBinder().get(), instance.c_str());
+ 	CHECK(status == STATUS_OK);
+ 
+-	ABinderProcess_joinThreadPool();
+-	looper->pollAll(-1);
++	// Poll binder from the thermal looper: ABinderProcess_joinThreadPool()
++	// never returns, so the netlink events would never be read.
++	int binder_fd = -1;
++	if (ABinderProcess_setupPolling(&binder_fd) != STATUS_OK || binder_fd < 0) {
++		LOG(ERROR) << "Failed to set up binder polling";
++		return shutdown(THERMAL_HAL_INTERNAL_ERROR);
++	}
++
++	if (!looper->addFd(binder_fd, 0, Looper::EVENT_INPUT, binderCallback, NULL)) {
++		LOG(ERROR) << "Failed to add the binder file descriptor to the mainloop";
++		return shutdown(THERMAL_HAL_INTERNAL_ERROR);
++	}
++
++	for (;;)
++		looper->pollAll(-1);
+ 
+ 	return EXIT_FAILURE;  // should not reach
+ }

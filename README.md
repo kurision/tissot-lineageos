@@ -29,6 +29,7 @@ image. Install the KernelSU-Next manager app to grant it; see
 |---|---|
 | **Install the ROM on your phone** | [docs/install.md](docs/install.md) |
 | **See what works, what's broken and what was fixed** | [docs/bugs.md](docs/bugs.md) |
+| Track ported drivers, HALs, features, and backports | [docs/porting.md](docs/porting.md) |
 | Build the ROM | [docs/building.md](docs/building.md) |
 | Repartition your phone for it (required) | [docs/dynamic-partitions.md](docs/dynamic-partitions.md), then [partition-tool/](partition-tool/README.md) |
 | Go back to stock, Treble, 4 GB or reclaim layout | [partition-tool/](partition-tool/README.md) |

@@ -89,6 +89,23 @@ git -C vendor/lineage apply /path/to/this/repo/patches/vendor-lineage-drop-arm64
 The kernel is built outside the Android build, because it needs Rust,
 then staged into the tree as a prebuilt.
 
+From this repository, use the build tool to build, stage, and package
+the ROM in order.
+
+```sh
+./scripts/build-tissot.sh all
+```
+
+Use `./scripts/build-tissot.sh kernel myrun` to build just the kernel,
+`./scripts/build-tissot.sh stage myrun` to stage a completed run, or
+`./scripts/build-tissot.sh rom` to build the ROM with the currently
+staged kernel. The ROM command verifies the staged hashes before it
+starts. Both builds run in the `losbuild` user systemd slice by default.
+The defaults match this setup, with four ROM build jobs and ccache in
+`~/android/ccache`. See `./scripts/build-tissot.sh --help` for overrides.
+
+The commands below show the individual steps for troubleshooting.
+
 ```sh
 git clone -b 6.18-lts https://github.com/kurision/tissot-kernel-port ~/development/kernel/ack-kgsl-618
 cd ~/development/kernel/ack-kgsl-618

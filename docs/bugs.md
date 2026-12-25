@@ -29,7 +29,7 @@ phone. **Untested** — I couldn't test it yet (see why).
 | GPS | Working with XTRA (fix time not measured) |
 | Camera LED flash / torch | **Open** (B2) |
 | IR blaster | **Open** (B3) |
-| Battery / deep sleep | **Open:** SoC never reaches its lowest power state (B4) |
+| Battery / deep sleep | **Fixed** in the kernel, not in a ROM build yet; battery saving not measured (B4) |
 | SELinux | Permissive; no denials left on boot and camera use |
 | Calls, SMS, mobile data | **Untested** (no SIM in my phone) |
 | Fingerprint | **Untested** (HAL up, enrolment not tried) |
@@ -62,18 +62,35 @@ phone. **Untested** — I couldn't test it yet (see why).
 - **To do:** add the IR LED node from the stock device tree, enable the
   driver, and check what the IR HAL expects.
 
-### B4. Battery drain at idle: no deep sleep
+### B4. Battery drain at idle
 
-- **How it shows:** idle screen-off current of about 11 mA. `qcom_stats`
-  shows `vlow` and `vmin` with count 0: the SoC never reaches XO shutdown
-  or VDD minimisation.
-- **Clues at boot:** `psci: [Firmware Bug]: failed to set PC mode: -1`,
-  `CPUidle PSCI: failed to create CPU PM domains ret=-517`, and
-  `CPU 0 failed to PSCI idle`. Only `s2idle` is offered for suspend.
-- **Also seen:** the screen wakes up now and then on its own (an RTC alarm
-  → SystemUI RingtonePlayer → a notification); source not identified yet.
-- **To do:** get the CPU idle states and PM domains working with this
-  bootloader's PSCI firmware; then trace the periodic wakes.
+- **Status:** Fixed in the kernel on `tissot-6.18.71` *(local)*, checked
+  with a temporarily booted kernel on 2026-12-25. Not in a ROM build yet.
+- **How it showed:** idle screen-off current of about 11 mA, and
+  `qcom_stats` had `vlow` and `vmin` at count 0. The APSS never reached XO
+  shutdown and the SoC never reached VDD minimisation.
+- **Cause:** drivers left clocks running, or failed to change them, across
+  suspend. Four fixes, all *(local)*:
+  - `eef9998786a2`: the RPM interrupt was off during noirq suspend, so
+    clock requests timed out.
+  - `31b284d20dab`: the USB interface clock stopped before the core clock,
+    which then failed to halt.
+  - `b5eea4b81773`: the SPI controller leaked a clock reference on each
+    sleep, which held XO on.
+  - `59ef8c0b172e`: the IPA clock kept a 40 MHz vote in the sleep set,
+    which kept the SoC out of VMIN.
+- **Result:** 13 of 13 sleeps reached XO shutdown, with 318 s of 401 s in
+  VMIN. Without the IPA fix, 22 of 22 reached XO shutdown and none VMIN.
+  See the 2026-12-25 entry in [LOG.md](../LOG.md).
+- **To do:**
+  - Make USB runtime PM automatic. The tests set
+    `7000000.usb/power/control` to `auto` by hand.
+  - Compare overnight battery drain; no saving has been measured yet.
+  - Test mobile data with a SIM, including data arriving during suspend.
+  - Look into the aborted suspends (`qpnp_fg_update_temp` is a common
+    source) and the remaining USB PHY (`HS-PHY`) warnings.
+  - Find what wakes the screen now and then (an RTC alarm → SystemUI
+    RingtonePlayer → a notification).
 
 ### B5. GPU compression (UBWC) is turned off
 

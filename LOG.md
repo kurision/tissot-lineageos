@@ -1082,3 +1082,46 @@ merge completed. `ro.soc.model` is MSM8953, `/dev/sensors` exists,
 vendor_init denials are gone. Two denials left: system_suspend reading
 the touchscreen's wakeup source name in sysfs (needs a sysfs_wakeup
 label), and adbroot opening `/vendor/lib64/libutils.so` (userdebug only).
+
+## 2026-12-25 — deep sleep: XO shutdown and VMIN reached
+
+Four kernel fixes on `tissot-6.18.71` (local, not pushed), found one after
+the other by tracing clocks across suspend:
+
+- `eef9998786a2` rpmsg: keep the RPM interrupt on during noirq suspend
+- `31b284d20dab` usb: dwc3: stop the core clock before the interface clock
+- `b5eea4b81773` spi: qup: stop leaking a clock reference on each sleep
+- `59ef8c0b172e` net: ipa2-lite: gate the IPA clock in system suspend
+
+The first three (kernel #126) gave XO shutdown on every sleep, but VLOW and
+VMIN stayed at 0. `ipa_clk` was the remaining blocker: it was never
+disabled, and the PM core blocks runtime suspend during system suspend, so
+the sleep set kept a 40 MHz vote. The vendor driver tells the IPA
+microcontroller and then turns the clock off; ipa2-lite now does the same
+(kernel #127).
+
+| | #126 | #127 |
+|---|---:|---:|
+| Suspends ok / failed | 22 / 15 | 13 / 11 |
+| APSS XO shutdowns | 22 | 13 |
+| Time in XO shutdown | 393 s | 401 s |
+| VLOW entries | 0 | 1 |
+| VMIN entries | 0 | 3569 |
+| Time in VMIN | 0 s | 318 s |
+
+Test: RAM boot with `fastboot boot`, unlock once, set
+`7000000.usb/power/control` to `auto`, screen off, unplug for several
+minutes, replug, read `qcom_stats` and `qcom_rpm_master_stats` in debugfs.
+The counters tick at 19.2 MHz. The two images had the same device tree and
+kernel config. Nothing was flashed.
+
+Testing a changed module without touching `/vendor`: append a second
+gzipped cpio to the boot image's ramdisk with `lib/modules/<name>.ko`,
+`modules.load` and `modules.dep`. First-stage init loads it, and the later
+`modprobe` from `/vendor` leaves it in place. Compare the build ID in
+`/sys/module/<name>/notes/.note.gnu.build-id` with the built file to be sure
+the new one is running.
+
+After #127: Wi-Fi, USB reconnect, charging and the modem were fine, with no
+resume failures. Not done yet: ROM build with these fixes, automatic USB
+runtime PM, overnight battery comparison, mobile data with a SIM.

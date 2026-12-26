@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <!-- Experimental LineageOS 24 sources only. Upstream tissot_mainline still assumes fixed system slots. -->
+  <!-- Use a separate checkout. The working port has a different hardware/sony/timekeep fork. -->
+  <remote name="Mainline" fetch="https://github.com/me-cafebabe-aosp-mainline" revision="lineage-24.0" />
+  <remote name="Mainline-dep-LineageOS" fetch="https://github.com/LineageOS" revision="lineage-24.0" />
+  <remote name="msm8953-mainline" fetch="https://github.com/msm8953-mainline" />
+  <!-- mainline.xml -->
+  <project path="packages/apps/DisplayModes" name="android_packages_apps_DisplayModes" remote="Mainline" />
+  <project path="prebuilts/bootmgr" name="android_prebuilts_bootmgr" remote="Mainline" revision="master" />
+  <project path="external/drm_hwcomposer-upstream" name="android_external_drm_hwcomposer-upstream" remote="Mainline" />
+  <project path="external/libdisplay-info-upstream" name="android_external_libdisplay-info-upstream" remote="Mainline" />
+  <project path="external/minigbm-upstream" name="android_external_minigbm-upstream" remote="Mainline" />
+  <project path="device/mainline/common" name="android_device_mainline_common" remote="Mainline" />
+  <project path="external/linux-firmware-mainline" name="android_external_linux-firmware-mainline" remote="Mainline" />
+  <project path="hardware/mainline/common" name="android_hardware_mainline_common" remote="Mainline" />
+  <project path="kernel/mainline/configs" name="android_kernel_mainline_configs" remote="Mainline" />
+  <project path="vendor/mainline" name="android_vendor_mainline" remote="Mainline" />
+  <project path="tools/selogger" name="android_tools_selogger" remote="Mainline" />
+  <!-- mainline-device-qcom.xml -->
+  <project path="external/lk2nd" name="android_external_lk2nd" remote="Mainline" />
+  <project path="device/mainline/qcom-common" name="android_device_mainline_qcom-common" remote="Mainline" />
+  <project path="hardware/mainline/qcom" name="android_hardware_mainline_qcom" remote="Mainline" />
+  <project path="hardware/sony/timekeep" name="android_hardware_sony_timekeep" remote="Mainline" />
+  <project path="device/xiaomi/mi89xx-mainline" name="android_device_xiaomi_mi89xx-mainline" remote="Mainline" />
+  <!-- mainline-external.xml -->
+  <project path="external/mainline-hw-deps/alsa-lib" name="android_external_alsa-lib" remote="Mainline" revision="lineage-24.0" />
+  <project path="external/mainline-hw-deps/alsa-ucm-conf" name="android_external_alsa-ucm-conf" remote="Mainline" revision="lineage-24.0" />
+  <project path="external/mainline-hw-deps/glib" name="android_external_glib" remote="Mainline" revision="main" />
+  <project path="external/mainline-hw-deps/libqmi" name="android_external_libqmi" remote="Mainline" revision="main" />
+  <project path="external/mainline-hw-deps/libqrtr-glib" name="android_external_libqrtr-glib" remote="Mainline" revision="main" />
+  <project path="external/mainline-hw-deps/libssc" name="android_external_libssc" remote="Mainline" revision="main" />
+  <project path="external/mainline-hw-deps/protobuf-c" name="android_external_protobuf-c" remote="Mainline" revision="master" />
+  <project path="external/libdrm-upstream" name="android_external_libdrm-upstream" remote="Mainline" />
+  <project path="external/mesa" name="android_external_mesa" remote="Mainline" />
+  <project path="prebuilts/mesa-build-dep" name="android_prebuilts_mesa-build-dep" remote="Mainline" />
+  <project path="external/libqrencode" name="android_external_libqrencode" remote="Mainline" revision="master" />
+  <!-- mainline-radio.xml -->
+  <project path="external/mainline-hw-deps/dbus" name="android_external_dbus" remote="Mainline" revision="lineage-24.0" />
+  <project path="external/mainline-hw-deps/ModemManager" name="android_external_ModemManager" remote="Mainline" revision="lineage-24.0" />
+  <project path="hardware/mainline/mm-radio" name="android_hardware_mainline_mm-radio" remote="Mainline" revision="lineage-24.0" />
+  <!-- mainline-dep-lineageos.xml -->
+  <project path="external/tinyhal" name="android_external_tinyhal" remote="Mainline-dep-LineageOS" />
+  <project path="hardware/intel/sensors-iio" name="android_hardware_intel_sensors-iio" remote="Mainline-dep-LineageOS" />
+  <!-- Kernel branch from the mi89xx-mainline README. Apply the device tree kernel patches separately. -->
+  <project path="kernel/mainline/msm8953-mainline" name="linux" remote="msm8953-mainline" revision="7.1.3/main" clone-depth="1" />
+</manifest>

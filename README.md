@@ -23,6 +23,9 @@ image. Install the KernelSU-Next manager app to grant it; see
 [docs/install.md](docs/install.md#root). Builds are userdebug, so
 `adb root` works as well.
 
+**Development direction** — [Move Tissot to mainline Linux](docs/mainline-transition.md).
+The current ROM uses ACK 6.18. Mainline is still in preparation.
+
 ## Start here
 
 | You want to | Read |

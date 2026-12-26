@@ -1173,3 +1173,25 @@ termination. For stutter under load, maybe: 7.3 changed how the scheduler
 shares CPU time between cgroups, with large frame rate gains under load on
 an old PC. Not tested here. Staying on 6.18, the newest Android release
 kernel branch.
+
+## 2026-12-27 — moving Tissot to mainline
+
+The decision to stay on 6.18 for the performance investigation was short
+term. Mainline is now the destination. Keep the working ACK build as a
+fallback. See the [migration record](docs/mainline-transition.md) for
+the upstream target, storage plan, partition patch and remaining tests.
+
+The December 26 bacon run completed at 13:43 Nepal time. The OTA is
+LineageOS 24 userdebug, incremental 1798268588, with the December 1 patch
+level. Several date-stamped filenames in out/ share one inode. Archived
+the December 26 ZIP and checksum, boot and super_empty images, staged
+kernel, modules, config and kernel package outside both build trees in
+../release-20261226/. The archive is on the same computer.
+
+Verified the OTA and payload signatures with the build's release
+certificate. The payload contains the archived boot image hash and the
+boot image contains the staged Image.gz-dtb. The 17 vendor module files
+match the staged files up to the appended 713-byte signature trailers.
+Kernel run tissot-61871-usbauto-20261226 reports 6.18.71-4k-13573-g59ef8c0b172e-dirty.
+The staging commit alone cannot reproduce this build. The earlier #127
+sleep measurements do not qualify this OTA. No new flash or build today.

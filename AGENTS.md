@@ -18,3 +18,10 @@ builds, staging, and ROM builds.
 - `./scripts/build-tissot.sh rom` checks the staged hashes and builds the ROM.
 
 The [build guide](docs/building.md) documents the environment and outputs.
+
+## Mainline transition
+
+The goal is to move Tissot to LineageOS mainline. Read
+[the migration record](docs/mainline-transition.md) before mainline work.
+Keep ACK 6.18 recoverable and preserve the existing dynamic partition layout.
+The current build script targets ACK. Mainline build support is still pending.

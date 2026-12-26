@@ -46,6 +46,7 @@ if rows:
     os.unlink(qf)
     fr = [x for x in csv.DictReader(io.StringIO(r.stdout[r.stdout.index('"ts"'):]))]
     main = {"scroll": "com.android.settings", "scroll_ends": "com.android.settings",
+            "scroll_mid": "com.android.settings",
             "scroll_loaded": "com.android.settings",
             "drawer_scroll": "com.android.launcher3", "drawer_open_close": "com.android.launcher3",
             "shade": "com.android.systemui", "home_switch": "", "recents": ""}

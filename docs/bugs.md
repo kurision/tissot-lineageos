@@ -29,7 +29,7 @@ phone. **Untested** — I couldn't test it yet (see why).
 | GPS | Working with XTRA (fix time not measured) |
 | Camera LED flash / torch | **Open** (B2) |
 | IR blaster | **Open** (B3) |
-| Battery / deep sleep | **Fixed** in the kernel, not in a ROM build yet; battery saving not measured (B4) |
+| Battery / deep sleep | Deep sleep **fixed** in the kernel, not in a ROM build yet; no battery saving seen yet (B4) |
 | SELinux | Permissive; no denials left on boot and camera use |
 | Calls, SMS, mobile data | **Untested** (no SIM in my phone) |
 | Fingerprint | **Untested** (HAL up, enrolment not tried) |
@@ -82,10 +82,16 @@ phone. **Untested** — I couldn't test it yet (see why).
 - **Result:** 13 of 13 sleeps reached XO shutdown, with 318 s of 401 s in
   VMIN. Without the IPA fix, 22 of 22 reached XO shutdown and none VMIN.
   See the 2026-12-25 entry in [LOG.md](../LOG.md).
+- **Overnight (2026-12-26, 8.2 h):** XO shutdown 94.5% of the time, but
+  VMIN only 37% and no battery saving: 58 mAh/h with the screen off,
+  against 40-50 on most earlier long idle stretches. The Wi-Fi chip was
+  in XO shutdown only 40% of the time, which probably limits VMIN.
 - **To do:**
   - Make USB runtime PM automatic. The tests set
     `7000000.usb/power/control` to `auto` by hand.
-  - Compare overnight battery drain; no saving has been measured yet.
+  - Let the Wi-Fi chip sleep longer: try Xiaomi's DTIM and beacon early
+    termination settings in `wcn36xx` (see the 2026-12-26 log entry).
+    Then repeat the overnight test.
   - Test mobile data with a SIM, including data arriving during suspend.
   - Look into the aborted suspends (`qpnp_fg_update_temp` is a common
     source) and the remaining USB PHY (`HS-PHY`) warnings.

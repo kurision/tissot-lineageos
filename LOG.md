@@ -1125,3 +1125,51 @@ the new one is running.
 After #127: Wi-Fi, USB reconnect, charging and the modem were fine, with no
 resume failures. Not done yet: ROM build with these fixes, automatic USB
 runtime PM, overnight battery comparison, mobile data with a SIM.
+
+## 2026-12-26 — overnight test, benchmark and a RescueParty restart
+
+**Restart.** At 00:58 a second `system` process crashed five times in 7 s:
+SELinux refused its SettingsProvider service. RescueParty then rebooted
+the phone. Not a kernel panic, as far as the logs show; what started the
+process is unknown. #127 is now flashed to `boot_b`.
+
+**Overnight on #127** (8.2 h, no restart or crash):
+
+- 993 suspends, 218 failed; APSS in XO shutdown 94.5% of the time.
+- VMIN 37%, VLOW under 1 s; modem and LPASS in XO shutdown 99%.
+- Wi-Fi (PRONTO) in XO shutdown only 40%, with 4-5 wakeups a second.
+  That probably limits VMIN.
+- Screen off: 467 mAh in 8.1 h (58 mAh/h). Most long idle stretches this
+  month: 40-50 mAh/h. No saving seen.
+- 488 Wi-Fi wakeups of the phone from 01:00 to 07:00; cause unknown.
+  Wireless debugging held a multicast lock all night, but `wcn36xx`
+  already asks the firmware to drop multicast and broadcast during
+  suspend.
+
+**Wi-Fi lead (untested).** `wcn36xx` doesn't read
+`WCNSS_qcom_cfg.ini`. Xiaomi's file sets `gEnableModulatedDTIM=3` and
+`enableBeaconEarlyTermination=1` with a wake interval of 11. `wcn36xx`
+asks for every 2nd DTIM in suspend and never enables beacon early
+termination. The router's DTIM period is 1, so every 2nd DTIM is about
+4.9 wakeups a second, close to what was measured.
+
+**Performance** (`scripts/perf/perf-bench.sh`). Settings scrolls at
+58-60 fps, the app drawer at 55-58, app switching at 42-53. Heavy
+background load drops scrolling to 45-46.
+
+- Background apps could use all 8 cores. Limiting them to 4 cut stutters
+  under load in all five paired runs: 2-15% before, 0-5% after. Now set in
+  msm8953-common `init.target.rc`; not in a ROM build yet. Pixels limit
+  them too: Pixel 3a and Pixel 4 to 2 cores.
+- Full GPU speed helped app switching and the drawer a little. On hold:
+  Pixel 3a and Pixel 4 don't raise the GPU clock on touch, and the
+  battery cost is unmeasured.
+- Full CPU speed made no difference to scrolling. DDR speed and blur
+  showed no clear effect in one run each.
+
+**Would a newer kernel help?** Not for Wi-Fi sleep: `wcn36xx` in 7.3 and
+mainline (7.4) still uses every 2nd DTIM and has no beacon early
+termination. For stutter under load, maybe: 7.3 changed how the scheduler
+shares CPU time between cgroups, with large frame rate gains under load on
+an old PC. Not tested here. Staying on 6.18, the newest Android release
+kernel branch.

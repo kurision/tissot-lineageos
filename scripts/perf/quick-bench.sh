@@ -5,6 +5,10 @@ P=/data/local/tmp/perf; F=/sys/devices/system/cpu/cpufreq/policy0/stats/time_in_
 gfx() { dumpsys gfxinfo $1 | awk -F': ' '/Total frames rendered/{f=$2} /^Janky frames:/{j=$2} /^50th percentile/{a=$2} /^90th percentile/{b=$2} /^95th percentile/{c=$2} /^99th percentile/{d=$2} END{printf "frames %s janky %s p50 %s p90 %s p95 %s p99 %s\n",f,j,a,b,c,d}'; }
 up() { input swipe 540 1500 540 500 180; sleep 0.45; input swipe 540 500 540 1500 180; sleep 0.45; }
 input keyevent WAKEUP; mkdir -p $P
+# The swipes are for portrait; in landscape they miss and the numbers are wrong.
+R=$(settings get system accelerometer_rotation); U=$(settings get system user_rotation); [ "$U" = null ] && U=0
+trap 'settings put system user_rotation $U; settings put system accelerometer_rotation $R' EXIT
+settings put system accelerometer_rotation 0; settings put system user_rotation 0; sleep 1
 case $1 in
 ui)
   am force-stop com.android.settings; am start -n com.android.settings/.Settings >/dev/null; sleep 3; up

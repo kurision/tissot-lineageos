@@ -17,9 +17,9 @@ Everything here was tested on one phone in December 2026. Yours may differ.
 | Vulkan | Not available: Mesa has no Vulkan driver for Adreno 5xx |
 | Hardware video playback: H.264, HEVC, VP8, VP9 | Working |
 | Hardware H.264 recording | Working |
-| Hardware VP8 recording | Offered, not tested |
+| Hardware VP8 recording | Working |
 | Main and front camera | Working: photos, 1080p video at 30 fps |
-| Telephoto camera | **Broken**: frames arrive, but without a picture |
+| Telephoto camera | Working: photos, 1080p video at 30 fps; focus not confirmed |
 | Focus motors, torch, notification LED | Working; focus on a real scene not checked |
 | Suspend | Working, over 100 sleeps in a row without a crash |
 | Double tap to wake | Ported, off by default |
@@ -34,13 +34,15 @@ Everything here was tested on one phone in December 2026. Yours may differ.
 ## Performance
 
 Late frames, measured with [`quick-bench.sh`](../scripts/perf/quick-bench.sh).
+The phone was in portrait. In landscape the display planes can't be used, and
+about 5–7 % of the frames in Settings are late.
 The GPU ran at up to 725 MHz in these tests; Xiaomi's limit is 650 MHz.
 
 | Test | Before the graphics work | Now |
 |---|---:|---:|
-| Settings, scrolling | 13 % | 1–2 % |
-| App drawer | 44 % | 6–9 % |
-| Notification shade | 24–40 % | 8–9 % |
+| Settings, scrolling | 13 % | 2 % |
+| App drawer | 44 % | 7–12 % |
+| Notification shade | 24–40 % | 6–10 % |
 | A Flutter app with blur, scrolling | 9 fps | 60 fps, the limit of the display |
 
 What made the difference, roughly in order:
@@ -74,6 +76,7 @@ state setup and not into drawing.
 | Crash when closing the camera | A reset of the ISPIF block turned off a VFE still in use. | Count the users of the VFE. |
 | Video freezes for one second | camss switches its frame drop period between two values. A late interrupt cancels the change. | Use three values. |
 | No 1080p from the rear camera | Wrong parent map for the camera timer clocks. | Fix the map in `gcc-msm8953.c`. |
+| Telephoto sends frames without a picture | The stock library keeps the sensor's start settings in two tables, and the driver had only the first. | Add the other 511 registers. |
 | Front camera video at 17 fps | The software image processing was too slow. | NEON code and better threading: 27 → 14 ms a frame. |
 | Video recording doesn't start | The video firmware wants all capture buffers before it loads its resources. | Register them first. |
 | Stopping a recording takes 13 s | The stop command went to an encoder that was already powered off. | Wake it up first. |

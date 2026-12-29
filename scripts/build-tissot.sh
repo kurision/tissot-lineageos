@@ -4,11 +4,15 @@ set -euo pipefail
 usage() {
     cat <<'EOF'
 Usage: build-tissot.sh [all [run] | kernel [run] | stage run | rom]
+       build-tissot.sh mainline-kernel | mainline-rom
 
   all      Build the kernel, stage it, and build the ROM (default).
   kernel   Build the kernel and its modules.
   stage    Stage a successful kernel run in the Android tree.
   rom      Verify the staged kernel and modules, then build the ROM.
+
+  mainline-kernel   Build the inline kernel for lineage_tissot_mainline.
+  mainline-rom      Build the mainline ROM including its kernel.
 
 Configuration: KERNEL_REPO, LOS, FIRMWARE_DIR, FIRMWARE_IMAGE,
                CCACHE_DIR, JOBS, BUILD_SLICE.
@@ -36,7 +40,7 @@ case "$mode" in
     stage)
         [[ $# -eq 2 && -n "$run" ]] || { usage >&2; exit 2; }
         ;;
-    rom)
+    rom|mainline-kernel|mainline-rom)
         [[ $# -eq 1 ]] || { usage >&2; exit 2; }
         ;;
     *)
@@ -84,8 +88,12 @@ build_rom() {
         tail -n +5 STAGED | sha256sum --check --status
         head -n 2 STAGED
     )
+    build_android bacon tissot
+}
+
+build_android() {
     run_scoped env LOS="$LOS" JOBS="$JOBS" CCACHE_DIR="$CCACHE_DIR" \
-        "$repo/scripts/build-probe.sh" bacon userdebug
+        "$repo/scripts/build-probe.sh" "$1" userdebug "$2"
 }
 
 case "$mode" in
@@ -97,4 +105,6 @@ case "$mode" in
     kernel) build_kernel ;;
     stage) stage_kernel ;;
     rom) build_rom ;;
+    mainline-kernel) build_android kernel tissot_mainline ;;
+    mainline-rom) build_android bacon tissot_mainline ;;
 esac

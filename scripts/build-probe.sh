@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# Build one target for lineage_tissot, timed, with memory pressure sampled
+# Build one Tissot target, timed, with memory pressure sampled
 # alongside it.
 #
-#   usage: build-probe.sh [target] [variant]
+#   usage: build-probe.sh [target] [variant] [device]
 #     target   default: nothing (Soong + Kati analysis only); e.g. bootimage
 #     variant  default: userdebug
+#     device   tissot (default) or tissot_mainline
 #   JOBS=n     parallel jobs for the compile phase (default 4: 16 GB RAM)
 #   SOONG_BUILD_GOGC=n   Go GC target for soong_build (needs
 #              patches/build-soong-SOONG_BUILD_GOGC.patch applied; else ignored)
@@ -27,6 +28,12 @@ NOTES=$(cd "$(dirname "$0")/.." && pwd)
 LOS=${LOS:-$HOME/android/lineageos}
 TARGET=${1:-nothing}
 VARIANT=${2:-userdebug}
+device=${3:-tissot}
+case "$device" in
+    tissot) ;;
+    tissot_mainline) export OUT_DIR=out-mainline ;;
+    *) echo "Unknown Tissot device: $device" >&2; exit 2 ;;
+esac
 JOBS=${JOBS:-4}
 [ -f "$LOS/build/envsetup.sh" ] || { echo "error: no Lineage tree at $LOS" >&2; exit 1; }
 
@@ -50,7 +57,8 @@ trap 'kill $sampler 2>/dev/null' EXIT
 cd "$LOS"
 # Keep the previous bootstrap.ninja: if the next run rebuilds soong_build and
 # re-analyses unexpectedly, diff this copy against the new one.
-[ -f out/soong/bootstrap.ninja ] && cp -p out/soong/bootstrap.ninja "$NOTES/logs/$stamp-bootstrap.ninja.before"
+bootstrap=${OUT_DIR:-out}/soong/bootstrap.ninja
+[ -f "$bootstrap" ] && cp -p "$bootstrap" "$NOTES/logs/$stamp-bootstrap.ninja.before"
 start=$(date +%s)
 (
 	set -e
@@ -67,7 +75,11 @@ start=$(date +%s)
 	fi
 	[ -n "${SOONG_BUILD_GOGC:-}" ] && export SOONG_BUILD_GOGC
 	source build/envsetup.sh
-	breakfast tissot "$VARIANT"
+	breakfast "$device" "$VARIANT"
+	if [[ ${TARGET_PRODUCT:-} != "lineage_$device" ]]; then
+		echo "Expected lineage_$device, got ${TARGET_PRODUCT:-no product}" >&2
+		exit 1
+	fi
 	echo "target=$TARGET variant=$VARIANT jobs=$JOBS"
 	echo "env: SKIP_ABI_CHECKS=${SKIP_ABI_CHECKS} ALLOW_MISSING_DEPENDENCIES=${ALLOW_MISSING_DEPENDENCIES:-} USE_CCACHE=${USE_CCACHE:-} CCACHE_DIR=${CCACHE_DIR:-} SOONG_BUILD_GOGC=${SOONG_BUILD_GOGC:-} BUILD_USERNAME=${BUILD_USERNAME:-$USER}"
 	grep -q SOONG_BUILD_GOGC build/soong/ui/build/soong.go && echo "gogc-patch: applied" || echo "gogc-patch: not applied"

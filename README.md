@@ -23,6 +23,12 @@ image. Install the KernelSU-Next manager app to grant it; see
 [docs/install.md](docs/install.md#root). Builds are userdebug, so
 `adb root` works as well.
 
+**Next: mainline Linux.** I'm also moving the phone to upstream Linux 7.4 with
+open graphics, video and camera drivers. It boots and scrolls smoothly, but it
+is experimental and has no download yet. See
+[docs/mainline.md](docs/mainline.md) for what works, what I fixed and how fast
+it is.
+
 ## Start here
 
 | You want to | Read |
@@ -32,6 +38,7 @@ image. Install the KernelSU-Next manager app to grant it; see
 | Track ported drivers, HALs, features, and backports | [docs/porting.md](docs/porting.md) |
 | Build the ROM | [docs/building.md](docs/building.md) |
 | Repartition your phone for it (required) | [docs/dynamic-partitions.md](docs/dynamic-partitions.md), then [partition-tool/](partition-tool/README.md) |
+| See the mainline Linux 7.4 port: status, fixes, performance | [docs/mainline.md](docs/mainline.md) |
 | Go back to stock, Treble, 4 GB or reclaim layout | [partition-tool/](partition-tool/README.md) |
 | Download the partition zips and the 6.18 OrangeFox | [Releases](https://github.com/kurision/tissot-lineageos/releases/latest) |
 | Follow how I went at it, bug by bug and step by step | [LOG.md](LOG.md) |
@@ -73,6 +80,7 @@ In plain words:
 | [`docs/building.md`](docs/building.md) | Sync, patches, kernel staging, build, install, SELinux status |
 | [`docs/dynamic-partitions.md`](docs/dynamic-partitions.md) | From the stock GPT to `super` + Virtual A/B: partition maps, every tree change, flashing steps, OTA test |
 | [`docs/integration-plan.md`](docs/integration-plan.md) | Every runtime change the port's diagnostic `/init` made, and where it went in the device tree |
+| [`docs/mainline.md`](docs/mainline.md) | The experimental build on mainline Linux 7.4 |
 | [`partition-tool/`](partition-tool/README.md) | Recovery zips that convert the GPT between any two known layouts, tested on disk images |
 | [`local_manifests/tissot.xml`](local_manifests/tissot.xml) | repo manifest for the device, vendor, hardware and kernel trees |
 | [`patches/`](patches) | Changes to LineageOS/AOSP projects that aren't in the device trees (apply after `repo sync`) |
@@ -88,6 +96,10 @@ In plain words:
 | [kurision/device_xiaomi_tissot](https://github.com/kurision/device_xiaomi_tissot) | `lineageos-24-dynpart` | device tree |
 | [kurision/device_xiaomi_msm8953-common](https://github.com/kurision/device_xiaomi_msm8953-common) | `lineageos-24-dynpart` | common device tree and SELinux policy |
 | [kurision/vendor_xiaomi_msm8953-common](https://github.com/kurision/vendor_xiaomi_msm8953-common) | `lineageos-24` | vendor blobs (with a netmgrd fix for 6.x) |
+| [kurision/android_external_mesa](https://github.com/kurision/android_external_mesa/tree/tissot-mesa-26.3.3) | `tissot-mesa-26.3.3` | mainline: GPU driver |
+| [kurision/linux](https://github.com/kurision/linux/tree/tissot-7.4-gpu) | `tissot-7.4-gpu` | mainline: kernel GPU and display changes |
+| [kurision/android_external_minigbm-upstream](https://github.com/kurision/android_external_minigbm-upstream/tree/tissot-mainline) | `tissot-mainline` | mainline: graphics buffers |
+| [kurision/android_external_drm_hwcomposer-upstream](https://github.com/kurision/android_external_drm_hwcomposer-upstream/tree/tissot-mainline) | `tissot-mainline` | mainline: display composition |
 
 The `lineageos-24` device-tree branches are the earlier non-super builds,
 for phones still on the old layout. The device trees and vendor blobs
@@ -100,6 +112,9 @@ started from [Evolution-X-Devices](https://github.com/Evolution-X-Devices).
 | `scripts/stage-kernel.sh <run> [tree]` | Copy a finished kernel build (image, modules in load order, ramdisk firmware) into `device/xiaomi/tissot-kernel/`. `KERNEL_REPO=`, `FIRMWARE_DIR=` or `FIRMWARE_IMAGE=` |
 | `scripts/build-probe.sh [target] [variant]` | Timed build of one target with memory-pressure sampling into `logs/`. `LOS=`, `JOBS=`, `CCACHE_DIR=`, `SOONG_BUILD_GOGC=` |
 | `scripts/prune-tree.sh apply\|undo\|status` | Hide directories tissot never builds from Soong, to cut analysis memory |
+| `scripts/build-tissot.sh mainline-rom` | Build the mainline ROM with its kernel |
+| `scripts/build-mesa-fast.sh OUT.so` | Rebuild only changed Mesa files, for quick driver tests |
+| `scripts/perf/quick-bench.sh ui\|start\|gpu\|app` | Measure late frames, app starts and GPU speed (runs on the phone as root) |
 | `partition-tool/build.sh` | Build the GPT conversion zips into `partition-tool/out/` |
 | `partition-tool/test/run_matrix.sh` | Test every layout pair on disk images |
 

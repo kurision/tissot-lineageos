@@ -97,7 +97,7 @@ In plain words:
 | [kurision/device_xiaomi_msm8953-common](https://github.com/kurision/device_xiaomi_msm8953-common) | `lineageos-24-dynpart` | common device tree and SELinux policy |
 | [kurision/vendor_xiaomi_msm8953-common](https://github.com/kurision/vendor_xiaomi_msm8953-common) | `lineageos-24` | vendor blobs (with a netmgrd fix for 6.x) |
 | [kurision/android_external_mesa](https://github.com/kurision/android_external_mesa/tree/tissot-mesa-26.3.3) | `tissot-mesa-26.3.3` | mainline: GPU driver |
-| [kurision/linux](https://github.com/kurision/linux/tree/tissot-7.4-gpu) | `tissot-7.4-gpu` | mainline: kernel GPU and display changes |
+| [kurision/linux](https://github.com/kurision/linux/tree/tissot-7.4) | `tissot-7.4` | mainline: kernel; the [full list](docs/mainline.md#source-code) has the other trees |
 | [kurision/android_external_minigbm-upstream](https://github.com/kurision/android_external_minigbm-upstream/tree/tissot-mainline) | `tissot-mainline` | mainline: graphics buffers |
 | [kurision/android_external_drm_hwcomposer-upstream](https://github.com/kurision/android_external_drm_hwcomposer-upstream/tree/tissot-mainline) | `tissot-mainline` | mainline: display composition |
 

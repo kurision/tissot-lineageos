@@ -28,6 +28,7 @@ Everything here was tested on one phone in December 2026. Yours may differ.
 | Automatic brightness, compass | Ported, not checked properly |
 | Fingerprint | Missing: needs a bridge to the secure world (QSEECOM) |
 | KernelSU-Next | Missing: waiting for official 7.4 support |
+| Video above 30 fps, slow motion, video stabilisation | Missing |
 | Lens shading and colour correction | Missing: photos look plainer than on stock |
 | SELinux | Permissive |
 
@@ -85,18 +86,26 @@ state setup and not into drawing.
 
 ## Source code
 
-The GPU work is public. Each commit names its original author.
+Each change names its original author. Kernel commits that combine the work of
+several people list them in the message.
 
 | Repository | Branch | Content |
 |---|---|---|
+| [linux](https://github.com/kurision/linux/tree/tissot-7.4) | `tissot-7.4` | The whole kernel: Linux 7.4 with the Mi A1 support |
 | [android_external_mesa](https://github.com/kurision/android_external_mesa/tree/tissot-mesa-26.3.3) | `tissot-mesa-26.3.3` | Mesa 26.3.3 with the Adreno 506 work |
-| [linux](https://github.com/kurision/linux/tree/tissot-7.4-gpu) | `tissot-7.4-gpu` | Kernel GPU and display changes on v7.4 |
 | [android_external_minigbm-upstream](https://github.com/kurision/android_external_minigbm-upstream/tree/tissot-mainline) | `tissot-mainline` | Compressed buffers |
 | [android_external_drm_hwcomposer-upstream](https://github.com/kurision/android_external_drm_hwcomposer-upstream/tree/tissot-mainline) | `tissot-mainline` | Display fixes |
+| [android_external_v4l2_codec2](https://github.com/kurision/android_external_v4l2_codec2/tree/tissot-mainline) | `tissot-mainline` | Hardware video |
+| [android_hardware_mainline_common](https://github.com/kurision/android_hardware_mainline_common/tree/tissot-mainline) | `tissot-mainline` | Camera: autofocus, three cameras, faster image processing |
+| [android_device_xiaomi_mi89xx-mainline](https://github.com/kurision/android_device_xiaomi_mi89xx-mainline/tree/tissot-mainline) | `tissot-mainline` | Device tree: partitions, power, thermal, camera, video |
+| [android_device_mainline_qcom-common](https://github.com/kurision/android_device_mainline_qcom-common/tree/tissot-mainline) | `tissot-mainline` | GPU settings |
+| [android_hardware_lineage_interfaces](https://github.com/kurision/android_hardware_lineage_interfaces/tree/tissot-port) | `tissot-port` | Power HAL fixes |
+| [android_hardware_linaro_libpm](https://github.com/kurision/android_hardware_linaro_libpm/tree/tissot-port) | `tissot-port` | Thermal HAL version 3 |
+| [android_system_fs_fs_mgr](https://github.com/kurision/android_system_fs_fs_mgr/tree/tissot-port) | `tissot-port` | Userdata layer for Virtual A/B |
+| [android_vendor_lineage](https://github.com/kurision/android_vendor_lineage/tree/tissot-port) | `tissot-port` | Kernel build fixes |
+| [android_build_soong](https://github.com/kurision/android_build_soong/tree/tissot-port) | `tissot-port` | Memory setting for small build machines |
 
-The rest of the 7.4 kernel (device tree, cameras, video, sound, sensors,
-charging) and the matching Android changes are not published yet. **You can't
-build a working ROM from these branches alone.**
+[`tissot-7.4-gpu`](https://github.com/kurision/linux/tree/tissot-7.4-gpu) has only the kernel's GPU and display changes.
 
 ## Building
 
@@ -105,13 +114,12 @@ This is how I build it, for reference:
 1. Sync LineageOS 24 with
    [`tissot-mainline.xml`](../local_manifests/tissot-mainline.xml) as an extra
    local manifest. Use a separate checkout from the 6.18 build.
-2. Switch the four projects above to the branches listed there.
-3. Apply [`tissot-mainline-dynpart.patch`](../patches/tissot-mainline-dynpart.patch)
-   in `device/xiaomi/mi89xx-mainline` and the userdata patch in
-   `system/fs/fs_mgr`. The phone needs the
-   [dynamic partition layout](dynamic-partitions.md).
-4. Run `./scripts/build-tissot.sh mainline-rom`. It builds the kernel too and
-   writes to `out-mainline/`.
+2. Switch the projects above to the branches listed there. The kernel goes to
+   `kernel/mainline/msm8953-mainline-7.4`.
+3. The phone needs the [dynamic partition layout](dynamic-partitions.md).
+4. Run `./scripts/build-tissot.sh mainline-rom` with
+   `TARGET_KERNEL_SOURCE=kernel/mainline/msm8953-mainline-7.4` set. It builds
+   the kernel too and writes to `out-mainline/`.
 
 With 16 GB of RAM I use `JOBS=4` and `SOONG_BUILD_GOGC=60` (needs
 [this patch](../patches/build-soong-SOONG_BUILD_GOGC.patch)).

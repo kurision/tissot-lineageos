@@ -24,8 +24,8 @@ image. Install the KernelSU-Next manager app to grant it; see
 `adb root` works as well.
 
 **Next: mainline Linux.** I'm also moving the phone to upstream Linux 7.4 with
-open graphics, video and camera drivers. It boots and scrolls smoothly, but it
-is experimental and has no download yet. See
+open graphics, video and camera drivers. It scrolls smoothly and enforces
+SELinux, but it is experimental and has no download yet. See
 [docs/mainline.md](docs/mainline.md) for what works, what I fixed and how fast
 it is.
 
@@ -39,6 +39,7 @@ it is.
 | Build the ROM | [docs/building.md](docs/building.md) |
 | Repartition your phone for it (required) | [docs/dynamic-partitions.md](docs/dynamic-partitions.md), then [partition-tool/](partition-tool/README.md) |
 | See the mainline Linux 7.4 port: status, fixes, performance | [docs/mainline.md](docs/mainline.md) |
+| Compare its performance between builds | [docs/measurements.md](docs/measurements.md) |
 | Go back to stock, Treble, 4 GB or reclaim layout | [partition-tool/](partition-tool/README.md) |
 | Download the partition zips and the 6.18 OrangeFox | [Releases](https://github.com/kurision/tissot-lineageos/releases/latest) |
 | Follow how I went at it, bug by bug and step by step | [LOG.md](LOG.md) |

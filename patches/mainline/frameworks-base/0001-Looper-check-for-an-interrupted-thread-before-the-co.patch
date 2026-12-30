@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:28:27 +0545
+Subject: [PATCH] Looper: check for an interrupted thread before the compat
+ change
+
+The compat check is far more expensive and ran for every message.
+
+From salaman/tsv-lineage.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I2d0f581c69b379e626d703c849557ee294760868
+---
+ core/java/android/os/Looper.java | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/core/java/android/os/Looper.java b/core/java/android/os/Looper.java
+index 14617aaa06ce..d120b5162c72 100644
+--- a/core/java/android/os/Looper.java
++++ b/core/java/android/os/Looper.java
+@@ -294,7 +294,10 @@ public final class Looper {
+         }
+         try {
+             msg.target.dispatchMessage(msg);
+-            if (isLooperClearsThreadInterruptedEnabled()) {
++            // The compat check is far more expensive than reading the flag, and this runs for every
++            // message: only ask when there is an interrupted state to clear.
++            if (Thread.currentThread().isInterrupted()
++                    && isLooperClearsThreadInterruptedEnabled()) {
+                 // Clear the interrupted state of the thread after dispatching the message.
+                 // This ensures that a new message dispatch starts with a clean interrupted state.
+                 Thread.interrupted();

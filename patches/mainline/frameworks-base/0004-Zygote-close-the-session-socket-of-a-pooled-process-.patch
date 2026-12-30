@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:28:28 +0545
+Subject: [PATCH] Zygote: close the session socket of a pooled process before
+ specializing it
+
+The socket has the SELinux label of zygote, so an app that closes it is refused
+the getsockopt() which close() does.
+
+From salaman/tsv-lineage.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I5980a03e5e29959455c7c966d8a6bead1efe6285
+---
+ core/java/com/android/internal/os/Zygote.java | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/core/java/com/android/internal/os/Zygote.java b/core/java/com/android/internal/os/Zygote.java
+index 9c6b12cf6fe5..b061b1de247f 100644
+--- a/core/java/com/android/internal/os/Zygote.java
++++ b/core/java/com/android/internal/os/Zygote.java
+@@ -844,6 +844,12 @@ public final class Zygote {
+                             + ioEx.getMessage());
+                     throw new RuntimeException(ioEx);
+                 } finally {
++                    // The session socket was accepted while this process ran as zygote, so it
++                    // carries zygote's SELinux label. Close it here, before specialization: an
++                    // app closing it later is denied the SO_LINGER getsockopt that libcore's
++                    // close() does. The client has the pid once the write above returns and
++                    // closes its end after reading it.
++                    IoUtils.closeQuietly(sessionSocket);
+                     try {
+                         // Since the raw FD is created by init and then loaded from an environment
+                         // variable (as opposed to being created by the LocalSocketImpl itself),

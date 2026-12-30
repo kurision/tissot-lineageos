@@ -1,0 +1,490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Wed, 30 Dec 2026 03:28:50 +0545
+Subject: [PATCH] tu/a5xx: fixes for Adreno 506
+
+Use the register values and workarounds of this GPU, limit the registers of
+compute shaders with barriers, the tile height and the framebuffer layers, and
+submit command buffers with compute work one by one on the lowest priority
+ring, so that they do not freeze the screen.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/freedreno/common/freedreno_devices.py |   2 +-
+ src/freedreno/ir3/ir3_ra.c                |   3 +-
+ src/freedreno/vulkan/tu5.h                |  12 +--
+ src/freedreno/vulkan/tu5_cmd.cc           | 104 ++++++++++++++++------
+ src/freedreno/vulkan/tu_cmd_buffer.cc     |   4 +-
+ src/freedreno/vulkan/tu_device.cc         |   2 +-
+ src/freedreno/vulkan/tu_knl_drm_msm.cc    |   4 +-
+ src/freedreno/vulkan/tu_queue.cc          |  86 ++++++++++++++++--
+ 8 files changed, 173 insertions(+), 44 deletions(-)
+
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 04deca8e..ef65bcb8 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -79,7 +79,7 @@ add_gpus([
+         gmem_align_w = 64,  gmem_align_h = 32,
+         tile_align_w = 64,  tile_align_h = 32,
+         tile_max_w   = 1024, # max_bitfield_val(7, 0, 5)
+-        tile_max_h   = max_bitfield_val(16, 9, 5),
++        tile_max_h   = 1024, # bins of 2048 rows and up render wrong with hw binning
+         num_vsc_pipes = 16,
+         cs_shared_mem_size = 32 * 1024,
+         num_sp_cores = 1,
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+index bd3c32ee..5330befe 100644
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2739,7 +2739,8 @@ calc_cs_barrier_reg_budget(struct ir3_shader_variant *v,
+     * and 1 half run, 8 of them do not; 3 waves of 9 full and 2 half run, of
+     * 9 and 4 do not).
+     */
+-   if (fd_dev_gpu_id(compiler->dev_id) == 505) {
++   const uint32_t gpu_id = fd_dev_gpu_id(compiler->dev_id);
++   if (gpu_id == 505 || gpu_id == 506 || gpu_id == 508 || gpu_id == 509) {
+       unsigned threads_per_wg =
+          v->local_size_variable
+             ? compiler->max_variable_workgroup_size
+diff --git a/src/freedreno/vulkan/tu5.h b/src/freedreno/vulkan/tu5.h
+index dfc77df0..00d760c8 100644
+--- a/src/freedreno/vulkan/tu5.h
++++ b/src/freedreno/vulkan/tu5.h
+@@ -20,21 +20,21 @@
+ #define TU5_CONST_ALLOC_VIEW_INDEX IR3_CONST_ALLOC_BINDLESS_BASE_ADDRS
+ 
+ /* The entries of the target addresses of the views in the global BO, see
+- * tu_device::a5xx_view_bases_offset: 16 views (or layers) of 10
++ * tu_device::a5xx_view_bases_offset: 256 views (or layers) of 10
+  */
+-#define TU5_VIEW_BASES (16 * 10)
++#define TU5_VIEW_BASES (TU5_MAX_TABLE_LAYERS * 10)
+ 
+-/* The dword of the texture descriptors with flags of Adreno 5xx, which
+- * reads the first six only
+- */
+ /* The layers of the table of the targets the primary command buffers write
+  * for the secondary ones (tu_device::a5xx_view_bases_offset)
+  */
+-#define TU5_MAX_TABLE_LAYERS 16
++#define TU5_MAX_TABLE_LAYERS 256 /* maxFramebufferLayers */
+ 
+ /* the bytes of zeros of tu_device::a5xx_zeros_offset: 512 vec4 */
+ #define TU5_ZEROS_SIZE (512 * 16)
+ 
++/* The dword of the texture descriptors with flags of Adreno 5xx, which
++ * reads the first six only
++ */
+ #define TU5_TEX_FLAGS 15
+ /* A 4444 format with alpha in the low bits: the built-in border colors, of
+  * which the packed 16-bit ones are decoded as texels of the format, are
+diff --git a/src/freedreno/vulkan/tu5_cmd.cc b/src/freedreno/vulkan/tu5_cmd.cc
+index 6eff447c..75403ee9 100644
+--- a/src/freedreno/vulkan/tu5_cmd.cc
++++ b/src/freedreno/vulkan/tu5_cmd.cc
+@@ -2612,9 +2612,60 @@ tu5_program_emit(struct tu_cs *ring, struct tu5_program *emit)
+    OUT_RING(ring, 0x00000000); /* VFD_CONTROL_5 */
+ }
+ 
++/* A framebuffer can have more layers than a mask of 32 bits: the layers
++ * drawn are those of the mask of views, or, without one, the first ones.
++ */
++#define tu5_foreach_layer(layer, mask, count)                                 \
++   for (uint32_t layer = 0; layer < ((mask) ? 32 : (count)); layer++)         \
++      if (!(mask) || ((mask) & BITFIELD_BIT(layer)))
++
++/* RB_CCU_CNTL splits the color cache between the SP cores, as
++ * fd5_ccu_cntl_bypass() and fd5_ccu_cntl_gmem() of the gallium driver.
++ */
++static uint32_t
++tu5_ccu_cntl_bypass(const struct tu_device *dev)
++{
++   const uint32_t cores = dev->physical_device->info->num_sp_cores;
++
++   return (32 * cores) << 21; /* COLOR_OFFSET */
++}
++
++static uint32_t
++tu5_ccu_cntl_gmem(const struct tu_device *dev)
++{
++   const uint32_t cores = dev->physical_device->info->num_sp_cores;
++   uint32_t size; /* 0: full, 2: quarter */
++
++   switch (dev->physical_device->dev_id.gpu_id) {
++   case 505:
++   case 506:
++   case 510:
++      size = 0;
++      break;
++   default:
++      size = 2;
++      break;
++   }
++
++   return size << 6 |                  /* DEPTH_CACHE_SIZE */
++          (1024 - 16 * cores) << 8 |   /* DEPTH_OFFSET */
++          size << 19 |                 /* COLOR_CACHE_SIZE */
++          (1024 - 8 * cores) << 21;    /* COLOR_OFFSET */
++}
++
+ void
+ tu5_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *ring)
+ {
++   /* Keep the workarounds that the kernel sets at start-up: RB DP2 clock
++    * gating off, and LM load kill off.
++    */
++   const uint32_t gpu_id = cmd->device->physical_device->dev_id.gpu_id;
++   const bool a505_family = gpu_id == 505 || gpu_id == 506 || gpu_id == 508 ||
++                            gpu_id == 509 || gpu_id == 512;
++   const uint32_t rb_dbg_eco = a505_family ? BITFIELD_BIT(9) : 0;
++   const uint32_t vpc_dbg_eco =
++      a505_family || gpu_id == 540 ? BITFIELD_BIT(23) : 0;
++
+    /* the highest bank bit UBWC is laid out by, as the kernel gives it to
+     * the display too (15 when it does not say, as a5xx always had)
+     */
+@@ -2685,7 +2736,7 @@ tu5_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *ring)
+    OUT_RING(ring, 0x00000040 | hbb << 1); /* RB_MODE_CNTL: the highest bank bit */
+ 
+    OUT_PKT4(ring, REG_A5XX_RB_DBG_ECO_CNTL, 1);
+-   OUT_RING(ring, 0x00100000); /* RB_DBG_ECO_CNTL */
++   OUT_RING(ring, 0x00100000 | rb_dbg_eco); /* RB_DBG_ECO_CNTL */
+ 
+    OUT_PKT4(ring, REG_A5XX_VFD_MODE_CNTL, 1);
+    OUT_RING(ring, 0x00000000); /* VFD_MODE_CNTL */
+@@ -2707,7 +2758,8 @@ tu5_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *ring)
+       OUT_RING(ring, 0x800400);
+    } else {
+       OUT_PKT4(ring, REG_A5XX_SP_DBG_ECO_CNTL, 1);
+-      OUT_RING(ring, 0x40000800); /* SP_DBG_ECO_CNTL */
++      /* bit 30 is for a510 and a530 only */
++      OUT_RING(ring, gpu_id == 510 || gpu_id == 530 ? 0x40000800 : 0x800);
+    }
+ 
+    OUT_PKT4(ring, REG_A5XX_TPL1_MODE_CNTL, 1);
+@@ -2718,7 +2770,7 @@ tu5_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *ring)
+    OUT_RING(ring, 0x00000000); /* HLSQ_TIMEOUT_THRESHOLD_1 */
+ 
+    OUT_PKT4(ring, REG_A5XX_VPC_DBG_ECO_CNTL, 1);
+-   OUT_RING(ring, 0x00000400); /* VPC_DBG_ECO_CNTL */
++   OUT_RING(ring, 0x00000400 | vpc_dbg_eco); /* VPC_DBG_ECO_CNTL */
+ 
+    OUT_PKT4(ring, REG_A5XX_HLSQ_MODE_CNTL, 1);
+    OUT_RING(ring, 0x00000001); /* HLSQ_MODE_CNTL */
+@@ -3956,8 +4008,8 @@ tu5_emit_load_clears(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+       }
+ 
+       /* the layers of the framebuffer, or those of the views */
+-      uint32_t layers = pass->num_views ? att->used_views
+-                                        : BITFIELD_MASK(fb->layers);
++      const uint32_t views = pass->num_views ? att->used_views : 0;
++      const uint32_t layers = pass->num_views ? 0 : fb->layers;
+ 
+       /* The resolve engine clears an RGBA8 target of one layer as a draw
+        * does, pixel for pixel, in less time: a pass of no draws over
+@@ -3974,7 +4026,7 @@ tu5_emit_load_clears(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+       if (!zs && cmd->state.subpass->color_count > 1)
+          other_rt = true;
+ 
+-      u_foreach_bit (layer, layers) {
++      tu5_foreach_layer (layer, views, layers) {
+          if (fast) {
+             tu5_fast_clear_color(cmd, cs, iview->image, format,
+                                  iview->vk.base_mip_level,
+@@ -4065,10 +4117,9 @@ tu5_sysmem_begin_flush(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    OUT_PKT4(cs, REG_A5XX_VFD_POWER_CNTL, 1);
+    OUT_RING(cs, info->num_sp_cores - 1); /* VFD_POWER_CNTL */
+ 
+-   /* 0x10000000 for BYPASS.. 0x7c13c080 for GMEM: */
+    tu_cs_emit_wfi(cs);
+    OUT_PKT4(cs, REG_A5XX_RB_CCU_CNTL, 1);
+-   OUT_RING(cs, 0x10000000); /* RB_CCU_CNTL */
++   OUT_RING(cs, tu5_ccu_cntl_bypass(cmd->device));
+ 
+    OUT_PKT4(cs, REG_A5XX_RB_CNTL, 1);
+    OUT_RING(cs, A5XX_RB_CNTL_WIDTH(0) | A5XX_RB_CNTL_HEIGHT(0) |
+@@ -4831,10 +4882,6 @@ tu5_resolve_sysmem(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                    const struct tu_image_view *dst_view, uint32_t layer_mask,
+                    uint32_t layers, const VkRect2D *rect)
+ {
+-   /* the layers of the framebuffer, or those of the views */
+-   if (!layer_mask)
+-      layer_mask = BITFIELD_MASK(layers);
+-
+    /* no draw for the occlusion queries: no sample counting in it, the
+     * samples of the draws counted again after it
+     * (dEQP-VK.query_pool.discard.*.precise.alpha_to_coverage*, which resolve)
+@@ -4879,7 +4926,7 @@ tu5_resolve_sysmem(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+          if (sf == PIPE_FORMAT_NONE || (sf != df && !stencil_to_s8))
+             continue;
+ 
+-         u_foreach_bit (i, layer_mask) {
++         tu5_foreach_layer (i, layer_mask, layers) {
+             struct tu5_surf src =
+                tu5_image_surf(src_view->image, src_plane, sf,
+                               src_view->vk.base_mip_level,
+@@ -4902,7 +4949,7 @@ tu5_resolve_sysmem(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+       return;
+    }
+ 
+-   u_foreach_bit (i, layer_mask) {
++   tu5_foreach_layer (i, layer_mask, layers) {
+       struct tu5_surf src =
+          tu5_image_surf(src_view->image, tu5_view_plane(src_view), src_format,
+                         src_view->vk.base_mip_level,
+@@ -5191,12 +5238,11 @@ tu5_clear_attachments(struct tu_cmd_buffer *cmd, uint32_t attachment_count,
+ 
+       for (uint32_t r = 0; r < rect_count; r++) {
+          /* with multiview, the layers of the views */
+-         uint32_t layers = subpass->multiview_mask
+-                              ? subpass->multiview_mask
+-                              : BITFIELD_MASK(rects[r].layerCount)
+-                                   << rects[r].baseArrayLayer;
++         const uint32_t views = subpass->multiview_mask;
++         const uint32_t base = views ? 0 : rects[r].baseArrayLayer;
+ 
+-         u_foreach_bit (layer, layers) {
++         tu5_foreach_layer (l, views, rects[r].layerCount) {
++            const uint32_t layer = base + l;
+ 
+             if (!iview) {
+                if (layer >= TU5_MAX_TABLE_LAYERS)
+@@ -5592,9 +5638,15 @@ tu5_cmd_render_gmem(struct tu_cmd_buffer *cmd)
+    tu5_set_render_mode(cs, BYPASS);
+    tu5_cache_flush(cs);
+    tu5_emit_lrz_flush(cmd, cs);
+-   /* the LRZ the binning pass and the tiles test, cleared before them */
+-   if (tu5_lrz_used(cmd))
++   /* the LRZ the binning pass and the tiles test, cleared before them, with
++    * the colour cache as in bypass, as fd5_clear_lrz() has it
++    */
++   if (tu5_lrz_used(cmd)) {
++      tu_cs_emit_wfi(cs);
++      OUT_PKT4(cs, REG_A5XX_RB_CCU_CNTL, 1);
++      OUT_RING(cs, tu5_ccu_cntl_bypass(cmd->device));
+       tu5_lrz_clear(cmd, cs);
++   }
+ 
+    OUT_PKT4(cs, REG_A5XX_GRAS_CL_CNTL, 1);
+    OUT_RING(cs, 0x00000080);
+@@ -5607,10 +5659,9 @@ tu5_cmd_render_gmem(struct tu_cmd_buffer *cmd)
+    OUT_PKT4(cs, REG_A5XX_VFD_POWER_CNTL, 1);
+    OUT_RING(cs, info->num_sp_cores - 1);
+ 
+-   /* 0x10000000 for BYPASS.. 0x7c13c080 for GMEM: */
+    tu_cs_emit_wfi(cs);
+    OUT_PKT4(cs, REG_A5XX_RB_CCU_CNTL, 1);
+-   OUT_RING(cs, 0x7c13c080);
++   OUT_RING(cs, tu5_ccu_cntl_gmem(cmd->device));
+ 
+    OUT_PKT4(cs, REG_A5XX_VPC_SO_OVERRIDE, 1);
+    OUT_RING(cs, 0);
+@@ -6956,11 +7007,10 @@ tu5_write_view_bases(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+     * buffers (see tu5_bind_layer())
+     */
+    const struct tu_framebuffer *fb = cmd->state.framebuffer;
+-   uint32_t views = subpass->multiview_mask;
+-   if (!views)
+-      views = BITFIELD_MASK(MIN2(fb ? fb->layers : 1, TU5_MAX_TABLE_LAYERS));
++   const uint32_t views = subpass->multiview_mask;
++   const uint32_t layers = MIN2(fb ? fb->layers : 1, TU5_MAX_TABLE_LAYERS);
+ 
+-   u_foreach_bit (view, views) {
++   tu5_foreach_layer (view, views, layers) {
+       uint64_t bases[10] = {};
+ 
+       for (unsigned i = 0; i < subpass->color_count; i++) {
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index eaa3c9c9..f4995158 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5449,7 +5449,8 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
+    tu_cs_end(&cmd_buffer->a5xx_binning_cs);
+ 
+    for (struct tu_cs *cs : { &cmd_buffer->cs, &cmd_buffer->draw_cs, &cmd_buffer->draw_epilogue_cs,
+-                             &cmd_buffer->tile_store_cs, &cmd_buffer->sub_cs }) {
++                             &cmd_buffer->tile_store_cs, &cmd_buffer->sub_cs,
++                             &cmd_buffer->a5xx_binning_cs }) {
+       VkResult result = tu_cs_get_status(cs);
+       if (result != VK_SUCCESS) {
+          vk_command_buffer_set_error(&cmd_buffer->vk, result);
+@@ -9802,6 +9803,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+       tu_emit_cache_flush<CHIP>(cmd);
+       tu5_dispatch(cmd, info->blocks, info->offsets, info->indirect);
+       cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
++      cmd->state.total_dispatches++;
+       return;
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index f581ef38..59350cd8 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1718,7 +1718,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
+       /* as in the stock driver: the layers are cleared, loaded and stored
+        * one by one
+        */
+-      props->maxFramebufferLayers = 2048;
++      props->maxFramebufferLayers = 256;
+       props->lineWidthGranularity = 0.0;
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+index 84ab61ff..ca1d9e20 100644
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -1257,7 +1257,7 @@ msm_queue_submit(struct tu_queue *queue, void *_submit,
+    /* Allocate without wait timeline semaphores */
+    in_syncobjs = (struct drm_msm_syncobj *) vk_zalloc(
+       &queue->device->vk.alloc,
+-      (wait_count + extra_wait_count) * sizeof(*in_syncobjs), 8,
++      MAX2(wait_count + extra_wait_count, 1) * sizeof(*in_syncobjs), 8,
+       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+ 
+    if (in_syncobjs == NULL) {
+@@ -1268,7 +1268,7 @@ msm_queue_submit(struct tu_queue *queue, void *_submit,
+    /* Allocate with signal timeline semaphores considered */
+    out_syncobjs = (struct drm_msm_syncobj *) vk_zalloc(
+       &queue->device->vk.alloc,
+-      (signal_count + extra_signal_count) * sizeof(*out_syncobjs), 8,
++      MAX2(signal_count + extra_signal_count, 1) * sizeof(*out_syncobjs), 8,
+       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+ 
+    if (out_syncobjs == NULL) {
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index 3e6cd0af..70fe615d 100644
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -70,6 +70,16 @@ tu_get_submitqueue_priority(const struct tu_physical_device *pdevice,
+    priority =
+       DIV_ROUND_UP((pdevice->submitqueue_priority_count - 1) * priority, 3);
+ 
++   /* a5xx: a ring is preempted only between submits, and the kernel puts up to
++    * eight of them into it. Use the last ring by default, so that apps drawn
++    * with OpenGL, on the ring before it, do not wait for all of those. Each
++    * ring has three priorities.
++    */
++   if (pdevice->info->chip == 5 &&
++       global_priority == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR &&
++       pdevice->submitqueue_priority_count >= 6)
++      priority = pdevice->submitqueue_priority_count - 3;
++
+    return priority;
+ }
+ 
+@@ -411,7 +421,7 @@ out:
+ }
+ 
+ static VkResult
+-queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
++queue_submit_one(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+ {
+    MESA_TRACE_FUNC();
+    struct tu_queue *queue = list_entry(_queue, struct tu_queue, vk);
+@@ -441,8 +451,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+ 
+    VkResult result =
+       tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       return result;
++   }
+ 
+    bool has_trace_points = false;
+    static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
+@@ -455,19 +467,26 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+    struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
+ 
+    void *submit = tu_submit_create(device);
+-   if (!submit)
++   if (!submit) {
++      result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++      pthread_mutex_unlock(&device->submit_mutex);
+       goto fail_create_submit;
++   }
+ 
+    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
+                                            cmd_buffers, cmdbuf_count);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       goto out;
++   }
+ 
+    result = resolve_cb_control_patchpoints(queue, submit, &dump_cmds,
+                                            cmd_buffers, cmdbuf_count);
+ 
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       goto out;
++   }
+ 
+    if (has_trace_points) {
+       tu_u_trace_submission_data_create(
+@@ -603,6 +622,63 @@ fail_create_submit:
+    return result;
+ }
+ 
++/* The kernel switches to another ring, such as that of the window system, only
++ * between two submits on a5xx, and takes a submit of more than about a second
++ * for a hang. Send command buffers with dispatches one by one, so that a long
++ * list of them neither freezes the screen nor gets the GPU reset. Every primary
++ * command buffer writes its state from the start, see tu5_init_hw().
++ */
++static VkResult
++queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
++{
++   struct tu_queue *queue = list_entry(_queue, struct tu_queue, vk);
++   const uint32_t count = vk_submit->command_buffer_count;
++
++   if (!tu_is_a5xx(queue->device) || count < 2 ||
++       vk_queue_submit_has_bind(vk_submit))
++      return queue_submit_one(_queue, vk_submit);
++
++   struct tu_cmd_buffer **cmd_buffers =
++      (struct tu_cmd_buffer **) vk_submit->command_buffers;
++
++   /* Render passes that go on in the next command buffer stay together */
++   for (uint32_t i = 0; i < count; i++) {
++      if (cmd_buffers[i]->state.suspend_resume != SR_NONE)
++         return queue_submit_one(_queue, vk_submit);
++   }
++
++   uint32_t start = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      const bool last = i == count - 1;
++      if (!last && !cmd_buffers[i]->state.total_dispatches)
++         continue;
++
++      /* The queue runs its submits in order: wait before the first one and
++       * signal after the last one.
++       */
++      struct vk_queue_submit part = *vk_submit;
++      part.command_buffers = &vk_submit->command_buffers[start];
++      part.command_buffer_count = i + 1 - start;
++      if (start != 0)
++         part.wait_count = 0;
++      if (!last)
++         part.signal_count = 0;
++
++      VkResult result = queue_submit_one(_queue, &part);
++      if (result != VK_SUCCESS) {
++         /* The parts before this one run already, so the application must not
++          * submit all of it again.
++          */
++         return start == 0 ? result
++                           : vk_queue_set_lost(_queue, "part of a submit failed");
++      }
++
++      start = i + 1;
++   }
++
++   return VK_SUCCESS;
++}
++
+ VkResult
+ tu_queue_init(struct tu_device *device,
+               struct tu_queue *queue,

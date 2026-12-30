@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Wed, 30 Dec 2026 03:28:29 +0545
+Subject: [PATCH] Aperture: start videos with 30 frames per second
+
+The first supported frame rate was used, which is 24 since the camera offers it.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: Ifdfc94338c330a01540a024a056e8d4d508c1310
+---
+ .../main/java/org/lineageos/aperture/models/FrameRate.kt    | 6 ++++++
+ .../org/lineageos/aperture/viewmodels/CameraViewModel.kt    | 5 +++--
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/app/src/main/java/org/lineageos/aperture/models/FrameRate.kt b/app/src/main/java/org/lineageos/aperture/models/FrameRate.kt
+index 898aa9a..1699a6e 100644
+--- a/app/src/main/java/org/lineageos/aperture/models/FrameRate.kt
++++ b/app/src/main/java/org/lineageos/aperture/models/FrameRate.kt
+@@ -20,5 +20,11 @@ enum class FrameRate(val value: Int) {
+         } else {
+             null
+         }
++
++        /**
++         * The frame rate to use until the user chose one: 30 FPS where available.
++         */
++        fun defaultOf(frameRates: Collection<FrameRate>) =
++            FPS_30.takeIf { it in frameRates } ?: frameRates.firstOrNull()
+     }
+ }
+diff --git a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+index 01d2461..85431f3 100644
+--- a/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
++++ b/app/src/main/java/org/lineageos/aperture/viewmodels/CameraViewModel.kt
+@@ -78,6 +78,7 @@ import org.lineageos.aperture.models.DistortionCorrectionMode
+ import org.lineageos.aperture.models.EdgeMode
+ import org.lineageos.aperture.models.Event
+ import org.lineageos.aperture.models.FlashMode
++import org.lineageos.aperture.models.FrameRate
+ import org.lineageos.aperture.models.GridMode
+ import org.lineageos.aperture.models.HardwareKey
+ import org.lineageos.aperture.models.HotPixelMode
+@@ -1439,7 +1440,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+ 
+             val videoFrameRate = cameraConfiguration.videoFrameRate.takeIf {
+                 videoQualityInfo.supportedFrameRates.contains(it)
+-            } ?: videoQualityInfo.supportedFrameRates.firstOrNull()
++            } ?: FrameRate.defaultOf(videoQualityInfo.supportedFrameRates)
+ 
+             val videoDynamicRange = cameraConfiguration.videoDynamicRange.takeIf {
+                 videoQualityInfo.supportedDynamicRanges.contains(it)
+@@ -1708,7 +1709,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
+ 
+             val videoFrameRate = preferencesRepository.videoFrameRate.value.takeIf {
+                 videoQualityInfo.supportedFrameRates.contains(it)
+-            } ?: videoQualityInfo.supportedFrameRates.firstOrNull()
++            } ?: FrameRate.defaultOf(videoQualityInfo.supportedFrameRates)
+ 
+             val videoDynamicRange = preferencesRepository.videoDynamicRange.value.takeIf {
+                 videoQualityInfo.supportedDynamicRanges.contains(it)

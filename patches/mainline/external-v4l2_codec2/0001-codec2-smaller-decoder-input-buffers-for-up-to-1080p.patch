@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:28:41 +0545
+Subject: [PATCH] codec2: smaller decoder input buffers for up to 1080p
+
+They hold compressed data and took 16 MB each, 4 MB are enough.
+
+Adapted from salaman/tsv-lineage.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I7a8779d569cc2293d3e0dbed57e29c3e037d80a6
+---
+ components/DecodeInterface.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/components/DecodeInterface.cpp b/components/DecodeInterface.cpp
+index db560db..f49ff04 100644
+--- a/components/DecodeInterface.cpp
++++ b/components/DecodeInterface.cpp
+@@ -26,9 +26,9 @@ constexpr size_t k4KArea = 3840 * 2160;
+ // when using higher bitrates, like 1Mb/s on slower devices. Also, this brings up compability
+ // with the Chrome browser as it is using 2MB buffer size for a 1080p stream, ref:
+ // https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/gpu_video_encode_accelerator_helpers.cc;l=25
+-constexpr size_t kInputBufferSizeFor1080p = 16 * 1024 * 1024;  // 16MB
++constexpr size_t kInputBufferSizeFor1080p = 4 * 1024 * 1024;  // 4MB
+ // Input bitstream buffer size for up to 4k streams.
+-constexpr size_t kInputBufferSizeFor4K = 4 * kInputBufferSizeFor1080p;
++constexpr size_t kInputBufferSizeFor4K = 64 * 1024 * 1024;  // 64MB
+ 
+ size_t calculateInputBufferSize(size_t area) {
+     if (area > k4KArea) {

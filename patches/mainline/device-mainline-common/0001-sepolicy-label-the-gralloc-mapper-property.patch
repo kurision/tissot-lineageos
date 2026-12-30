@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Wed, 30 Dec 2026 03:28:42 +0545
+Subject: [PATCH] sepolicy: label the gralloc mapper property
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sepolicy/private/property_contexts | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/sepolicy/private/property_contexts b/sepolicy/private/property_contexts
+index d2a1029..3a67515 100644
+--- a/sepolicy/private/property_contexts
++++ b/sepolicy/private/property_contexts
+@@ -1,2 +1,5 @@
+ # Bootsplash
+ sys.bootsplash.		u:object_r:bootsplash_prop:s0 exact string
++
++# Gralloc mapper that zygote preloads
++ro.ui.gralloc5_mapper_suffix	u:object_r:build_prop:s0 exact string

@@ -1,0 +1,1498 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Tue, 29 Dec 2026 14:49:49 +0545
+Subject: [PATCH] camera: mainline: add 60 and 120 fps video and colour
+ correction
+
+Offer the frame rates of the sensor, and those above 60 fps as constrained high speed video. Convert raw frames to YUV in one step, and write the outputs on a thread of their own to keep up with 120 fps.
+
+Apply a per-device colour matrix (color_matrix). Take the black level off the sum of the samples, so that noise does not skew the white balance of dark frames.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ interfaces/camera/mainline/Properties.cpp     |  16 +
+ interfaces/camera/mainline/Properties.h       |   3 +
+ interfaces/camera/mainline/README.md          |   9 +-
+ .../mainline/device/CameraDescription.cpp     |  57 +++-
+ .../mainline/device/CameraDescription.h       |   9 +
+ .../camera/mainline/device/StreamPlanner.cpp  |  27 ++
+ .../camera/mainline/device/StreamPlanner.h    |  12 +
+ interfaces/camera/mainline/isp/SoftIsp.cpp    | 299 +++++++++++++++---
+ interfaces/camera/mainline/isp/SoftIsp.h      |  26 +-
+ .../mainline/session/CameraDeviceSession.cpp  | 110 +++++--
+ .../mainline/session/CameraDeviceSession.h    |  35 +-
+ .../camera/mainline/session/CaptureStream.cpp |  29 +-
+ .../camera/mainline/session/CaptureStream.h   |  13 +-
+ .../mainline/session/RequestSettings.cpp      |   9 +-
+ .../mainline/tests/CameraDescriptionTest.cpp  |  29 ++
+ interfaces/camera/mainline/tests/IspTest.cpp  | 119 ++++++-
+ .../camera/mainline/tests/PropertiesTest.cpp  |  12 +
+ .../mainline/tests/StreamPlannerTest.cpp      |  23 ++
+ 18 files changed, 735 insertions(+), 102 deletions(-)
+
+diff --git a/interfaces/camera/mainline/Properties.cpp b/interfaces/camera/mainline/Properties.cpp
+index e65b8e0..79a2103 100644
+--- a/interfaces/camera/mainline/Properties.cpp
++++ b/interfaces/camera/mainline/Properties.cpp
+@@ -55,6 +55,21 @@ std::optional<int> ParseBlackLevel(const std::string& value) {
+     return level;
+ }
+ 
++std::optional<std::array<int, 9>> ParseColorMatrix(const std::string& value) {
++    const auto numbers = ::android::base::Split(value, ",");
++    std::array<int, 9> matrix;
++    if (numbers.size() != matrix.size()) return std::nullopt;
++    for (size_t i = 0; i < matrix.size(); ++i) {
++        if (!::android::base::ParseInt(::android::base::Trim(numbers[i]), &matrix[i], -8000, 8000)) {
++            return std::nullopt;
++        }
++    }
++    for (size_t row = 0; row < matrix.size(); row += 3) {
++        if (matrix[row] + matrix[row + 1] + matrix[row + 2] != 1000) return std::nullopt;
++    }
++    return matrix;
++}
++
+ std::optional<std::vector<std::string>> ParseLedNames(const std::string& value) {
+     if (value == "none") return std::vector<std::string>{};
+     std::vector<std::string> names;
+@@ -141,6 +156,7 @@ Properties::DeviceProperties Properties::LoadDeviceProperties(
+         Merge(&merged.advertise_rgb, prefix, "advertise_rgb", get, ParseOptionalBool);
+         Merge(&merged.flash_led, prefix, "flash_led", get, ParseLedNames);
+         Merge(&merged.black_level, prefix, "black_level", get, ParseBlackLevel);
++        Merge(&merged.color_matrix, prefix, "color_matrix", get, ParseColorMatrix);
+         Merge(&merged.focal_length_um, prefix, "focal_length_um", get, ParsePositive);
+         Merge(&merged.pixel_size_nm, prefix, "pixel_size_nm", get, ParsePositive);
+         Merge(&merged.focus_far, prefix, "focus_far", get, ParsePositive);
+diff --git a/interfaces/camera/mainline/Properties.h b/interfaces/camera/mainline/Properties.h
+index f61fa3e..687fc73 100644
+--- a/interfaces/camera/mainline/Properties.h
++++ b/interfaces/camera/mainline/Properties.h
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <functional>
+ #include <optional>
+ #include <string>
+@@ -82,6 +83,8 @@ struct Properties {
+         // Black level of a raw Bayer sensor, in its bit depth (e.g. 64 of
+         // 1023 at 10 bit) for the software ISP.
+         std::optional<int> black_level;
++        // See ColorMatrix.
++        std::optional<std::array<int, 9>> color_matrix;
+         // The lens' focal length in micrometres, and the size of a pixel of
+         // the largest capture size in nanometres: tell apart the lenses of
+         // several cameras facing the same way.
+diff --git a/interfaces/camera/mainline/README.md b/interfaces/camera/mainline/README.md
+index 5861bb2..5fad1f2 100644
+--- a/interfaces/camera/mainline/README.md
++++ b/interfaces/camera/mainline/README.md
+@@ -277,11 +277,11 @@ Raw Bayer capture modes are processed on the CPU, frame by frame:
+    10 bit, as on most sensors), white balance and digital gain, and the sRGB
+    gamma curve, in one lookup table per Bayer colour.
+ 2. Bilinear demosaicing.
+-3. RGB to I420 (BT.601), with 25% extra saturation, as there is no colour
+-   correction matrix.
++3. RGB to I420 (BT.601), including the per-device `color_matrix`, or 25% extra
++   saturation without one. The matrix is applied to gamma encoded values, which
++   is exact for grays and an approximation for other colours.
+ 
+-There is no lens shading correction, denoising, sharpening or colour
+-correction. Statistics of every frame (mean per colour, clipped samples)
++There is no lens shading correction, denoising or sharpening. Statistics of every frame (mean per colour, clipped samples)
+ drive:
+ 
+ * auto white balance: gray world, smoothed;
+@@ -393,6 +393,7 @@ adb logcat -s MainlineCamera_Discovery
+ | `prefer_rgb` | bool | Overrides the global `prefer_rgb`. |
+ | `advertise_rgb` | bool | Overrides the global `advertise_rgb`. |
+ | `black_level` | int | Black level of a raw Bayer sensor in its bit depth (e.g. `64` of 1023 at 10 bit), for the software ISP. |
++| `color_matrix` | ints | Colour correction for the software ISP, white balanced sensor RGB to sRGB: 9 comma separated numbers in thousandths, by rows, each row with a sum of 1000. |
+ | `focal_length_um` | int | Focal length of the lens in micrometres (e.g. `3850`), reported to apps. |
+ | `pixel_size_nm` | int | Pixel size at the largest capture size in nanometres (e.g. `1250`), for the reported sensor size. |
+ | `focus_far`, `focus_near` | int | Positions of the focus motor auto focus works between: slightly beyond those focused at infinity and at the closest distance. By default its full range. |
+diff --git a/interfaces/camera/mainline/device/CameraDescription.cpp b/interfaces/camera/mainline/device/CameraDescription.cpp
+index 775f79f..8f7edd4 100644
+--- a/interfaces/camera/mainline/device/CameraDescription.cpp
++++ b/interfaces/camera/mainline/device/CameraDescription.cpp
+@@ -51,6 +51,9 @@ constexpr int64_t kJpegStallNsPerPixel = 40;
+ // Room for the APP1 segment (EXIF and thumbnail) on top of the image data.
+ constexpr int32_t kJpegHeaderSize = 256 * 1024;
+ 
++// Frame rate of the preview while recording at a high speed.
++constexpr int32_t kHighSpeedPreviewFrameRate = 30;
++
+ // Frame rate below which the lower end of the fps ranges does not go.
+ constexpr int32_t kMinRangeFrameRate = 15;
+ 
+@@ -154,6 +157,24 @@ void CameraDescription::BuildCharacteristics() {
+     int32_t min_rate = INT32_MAX;
+     for (const auto& range : fps_ranges_) min_rate = std::min(min_rate, range[0]);
+ 
++    // Per mode: preview only, and preview plus recording. The framework sends
++    // one request with a preview buffer per batch.
++    std::vector<int32_t> high_speed;
++    for (const auto& mode : planner_.HighSpeedModes()) {
++        // They have to be ordinary output sizes as well.
++        if (!planner_.IsOutputSize(mode.size)) continue;
++        const int32_t rate = StreamPlanner::MaxFrameRate(mode);
++        for (const int32_t lowest : {kHighSpeedPreviewFrameRate, rate}) {
++            high_speed.insert(high_speed.end(), {mode.size.width, mode.size.height, lowest, rate,
++                                                 rate / kHighSpeedPreviewFrameRate});
++            const std::array<int32_t, 2> range = {lowest, rate};
++            if (std::find(high_speed_fps_ranges_.begin(), high_speed_fps_ranges_.end(), range) ==
++                high_speed_fps_ranges_.end()) {
++                high_speed_fps_ranges_.push_back(range);
++            }
++        }
++    }
++
+     const auto& properties = candidate_.properties;
+     const float physical_width =
+             properties.pixel_size_nm.has_value()
+@@ -189,6 +210,9 @@ void CameraDescription::BuildCharacteristics() {
+         fps_ranges.push_back(range[1]);
+     }
+     m.Set(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fps_ranges);
++    if (!high_speed.empty()) {
++        m.Set(ANDROID_CONTROL_AVAILABLE_HIGH_SPEED_VIDEO_CONFIGURATIONS, high_speed);
++    }
+     m.Set(ANDROID_CONTROL_AE_COMPENSATION_RANGE, std::vector<int32_t>{0, 0});
+     m.Set(ANDROID_CONTROL_AE_COMPENSATION_STEP, std::vector<camera_metadata_rational_t>{{1, 2}});
+     m.SetU8(ANDROID_CONTROL_AE_LOCK_AVAILABLE, ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE);
+@@ -255,8 +279,13 @@ void CameraDescription::BuildCharacteristics() {
+                has_auto_focus() ? kNominalMinimumFocusDioptres : 0.0f);
+ 
+     // android.request
+-    m.Set(ANDROID_REQUEST_AVAILABLE_CAPABILITIES,
+-          std::vector<uint8_t>{ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE});
++    std::vector<uint8_t> capabilities = {
++            ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE};
++    if (!high_speed.empty()) {
++        capabilities.push_back(
++                ANDROID_REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO);
++    }
++    m.Set(ANDROID_REQUEST_AVAILABLE_CAPABILITIES, capabilities);
+     m.SetI32(ANDROID_REQUEST_MAX_NUM_INPUT_STREAMS, 0);
+     m.Set(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS,
+           std::vector<int32_t>{0, kMaxProcessedStreams, kMaxStallingStreams});
+@@ -346,7 +375,10 @@ std::optional<CaptureMode> CameraDescription::PlanStreams(const device::StreamCo
+     using metadata::ScalerAvailableStreamUseCases;
+     using metadata::SensorPixelMode;
+ 
+-    if (config.operationMode != StreamConfigurationMode::NORMAL_MODE) {
++    const bool high_speed =
++            config.operationMode == StreamConfigurationMode::CONSTRAINED_HIGH_SPEED_MODE &&
++            !high_speed_fps_ranges_.empty();
++    if (config.operationMode != StreamConfigurationMode::NORMAL_MODE && !high_speed) {
+         *why = "unsupported operation mode " + toString(config.operationMode);
+         return std::nullopt;
+     }
+@@ -438,9 +470,28 @@ std::optional<CaptureMode> CameraDescription::PlanStreams(const device::StreamCo
+         return std::nullopt;
+     }
+ 
++    if (high_speed) {
++        // Preview and recording, both in the size of the mode.
++        auto mode = planner_.PlanHighSpeed(sizes);
++        if (stalling > 0 || !mode.has_value() ||
++            std::any_of(sizes.begin(), sizes.end(),
++                        [&](const Size& size) { return size != mode->size; })) {
++            *why = "not a high speed configuration";
++            return std::nullopt;
++        }
++        return mode;
++    }
++
+     auto mode = planner_.Plan(sizes);
+     if (!mode.has_value()) *why = "no capture mode covers all streams";
+     return mode;
+ }
+ 
++std::optional<CaptureMode> CameraDescription::PlanHighSpeed(
++        const device::StreamConfiguration& config) const {
++    std::vector<Size> sizes;
++    for (const auto& stream : config.streams) sizes.push_back({stream.width, stream.height});
++    return planner_.PlanHighSpeed(sizes);
++}
++
+ }  // namespace aidl::android::hardware::camera::mainline
+diff --git a/interfaces/camera/mainline/device/CameraDescription.h b/interfaces/camera/mainline/device/CameraDescription.h
+index 4f6efcb..d9d0918 100644
+--- a/interfaces/camera/mainline/device/CameraDescription.h
++++ b/interfaces/camera/mainline/device/CameraDescription.h
+@@ -51,6 +51,11 @@ class CameraDescription {
+     float max_zoom() const { return max_zoom_; }
+     // ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES as (min, max) pairs.
+     const std::vector<std::array<int32_t, 2>>& fps_ranges() const { return fps_ranges_; }
++    // The ranges of slow motion, above those of fps_ranges(): the android
++    // characteristics only have them for constrained high speed sessions.
++    const std::vector<std::array<int32_t, 2>>& high_speed_fps_ranges() const {
++        return high_speed_fps_ranges_;
++    }
+     int32_t jpeg_max_size() const { return jpeg_max_size_; }
+     float focal_length() const { return focal_length_; }
+     float aperture() const { return aperture_; }
+@@ -59,6 +64,9 @@ class CameraDescription {
+     // Returns nullopt, with the reason in `why`, if it is not supported.
+     std::optional<CaptureMode> PlanStreams(const device::StreamConfiguration& config,
+                                            std::string* why) const;
++    // The capture mode for requests with one of high_speed_fps_ranges(), for
++    // a configuration that PlanStreams() accepted.
++    std::optional<CaptureMode> PlanHighSpeed(const device::StreamConfiguration& config) const;
+ 
+   private:
+     CameraDescription(const CameraCandidate& candidate, int32_t flash_levels);
+@@ -69,6 +77,7 @@ class CameraDescription {
+     StreamPlanner planner_;
+     float max_zoom_ = 1.0f;
+     std::vector<std::array<int32_t, 2>> fps_ranges_;
++    std::vector<std::array<int32_t, 2>> high_speed_fps_ranges_;
+     int32_t jpeg_max_size_ = 0;
+     float focal_length_ = 0.0f;
+     float aperture_ = 0.0f;
+diff --git a/interfaces/camera/mainline/device/StreamPlanner.cpp b/interfaces/camera/mainline/device/StreamPlanner.cpp
+index 73ec864..aafb008 100644
+--- a/interfaces/camera/mainline/device/StreamPlanner.cpp
++++ b/interfaces/camera/mainline/device/StreamPlanner.cpp
+@@ -57,6 +57,16 @@ StreamPlanner::StreamPlanner(const std::vector<FormatDescription>& formats) {
+         }
+     }
+ 
++    const auto high_speed = std::stable_partition(
++            modes_.begin(), modes_.end(), [](const CaptureMode& mode) {
++                return FrameRate(mode.intervals.back().ToNanoseconds()) <= kMaxNormalFrameRate;
++            });
++    // Unless there is nothing else.
++    if (high_speed != modes_.begin()) {
++        high_speed_modes_.assign(high_speed, modes_.end());
++        modes_.erase(high_speed, modes_.end());
++    }
++
+     for (const auto& mode : modes_) {
+         if (mode.size.Area() > max_size_.Area()) max_size_ = mode.size;
+     }
+@@ -100,6 +110,23 @@ std::vector<int32_t> StreamPlanner::FrameRates() const {
+     return std::vector<int32_t>(rates.begin(), rates.end());
+ }
+ 
++int32_t StreamPlanner::MaxFrameRate(const CaptureMode& mode) {
++    return FrameRate(mode.MinFrameDurationNs());
++}
++
++std::optional<CaptureMode> StreamPlanner::PlanHighSpeed(const std::vector<Size>& outputs) const {
++    const CaptureMode* best = nullptr;
++    for (const auto& mode : high_speed_modes_) {
++        if (!std::all_of(outputs.begin(), outputs.end(),
++                         [&](const Size& output) { return mode.size.Contains(output); })) {
++            continue;
++        }
++        if (best == nullptr || mode.size.Area() < best->size.Area()) best = &mode;
++    }
++    if (best == nullptr) return std::nullopt;
++    return *best;
++}
++
+ std::optional<CaptureMode> StreamPlanner::Plan(const std::vector<Size>& outputs) const {
+     Size needed;
+     for (const auto& output : outputs) {
+diff --git a/interfaces/camera/mainline/device/StreamPlanner.h b/interfaces/camera/mainline/device/StreamPlanner.h
+index 71ca2ec..6fe9f97 100644
+--- a/interfaces/camera/mainline/device/StreamPlanner.h
++++ b/interfaces/camera/mainline/device/StreamPlanner.h
+@@ -77,8 +77,20 @@ class StreamPlanner {
+ 
+     const std::vector<CaptureMode>& Modes() const { return modes_; }
+ 
++    // Capture modes that only run faster than kMaxNormalFrameRate, for slow
++    // motion; not among Modes(). They usually see less than the full field of
++    // view.
++    const std::vector<CaptureMode>& HighSpeedModes() const { return high_speed_modes_; }
++    // The high speed mode for a set of outputs, nullopt when there is none.
++    std::optional<CaptureMode> PlanHighSpeed(const std::vector<Size>& outputs) const;
++    // Highest frame rate of a mode, rounded.
++    static int32_t MaxFrameRate(const CaptureMode& mode);
++
++    static constexpr int32_t kMaxNormalFrameRate = 60;
++
+   private:
+     std::vector<CaptureMode> modes_;
++    std::vector<CaptureMode> high_speed_modes_;
+     std::vector<OutputSize> output_sizes_;
+     Size max_size_;
+ };
+diff --git a/interfaces/camera/mainline/isp/SoftIsp.cpp b/interfaces/camera/mainline/isp/SoftIsp.cpp
+index e720a2e..425569f 100644
+--- a/interfaces/camera/mainline/isp/SoftIsp.cpp
++++ b/interfaces/camera/mainline/isp/SoftIsp.cpp
+@@ -15,9 +15,9 @@
+ #include <atomic>
+ #include <cmath>
+ #include <thread>
++#include <utility>
+ 
+ #include <android-base/logging.h>
+-#include <libyuv/convert.h>
+ 
+ namespace aidl::android::hardware::camera::mainline {
+ 
+@@ -139,13 +139,177 @@ void DemosaicRow(const uint8_t* __restrict up, const uint8_t* __restrict mid,
+     for (; x < width; ++x) pixel(x, x - 1, Reflect(x + 1, width));
+ }
+ 
+-// Applies kSaturation to a chroma plane.
+-void Saturate(uint8_t* __restrict plane, size_t size) {
+-    static_assert(SoftIsp::kSaturation == 1.25);
+-    for (size_t i = 0; i < size; ++i) {
+-        const int16_t scaled = static_cast<int16_t>((5 * (plane[i] - 128) + 2) >> 2);
+-        plane[i] = static_cast<uint8_t>(
+-                std::min<int16_t>(std::max<int16_t>(scaled, 16 - 128), 240 - 128) + 128);
++uint8_t Luma(const YuvWeights& w, int r, int g, int b) {
++    return static_cast<uint8_t>((w.y[0] * r + w.y[1] * g + w.y[2] * b + 0x1080) >> 8);
++}
++
++uint8_t Chroma(const int16_t* w, int r, int g, int b) {
++    const int value = (w[0] * r + w[1] * g + w[2] * b + 32) >> 6;
++    return static_cast<uint8_t>(std::clamp(value, 16 - 128, 240 - 128) + 128);
++}
++
++#if defined(__aarch64__)
++inline uint8x16_t Luma(const YuvWeights& w, uint8x16_t r, uint8x16_t g, uint8x16_t b) {
++    const auto half = [&w](uint8x8_t r, uint8x8_t g, uint8x8_t b) __attribute__((always_inline)) {
++        uint16x8_t sum = vmlal_u8(vdupq_n_u16(0x1080), r, vdup_n_u8(w.y[0]));
++        sum = vmlal_u8(sum, g, vdup_n_u8(w.y[1]));
++        return vshrn_n_u16(vmlal_u8(sum, b, vdup_n_u8(w.y[2])), 8);
++    };
++    return vcombine_u8(half(vget_low_u8(r), vget_low_u8(g), vget_low_u8(b)),
++                       half(vget_high_u8(r), vget_high_u8(g), vget_high_u8(b)));
++}
++
++inline uint8x8_t Chroma(const int16_t* w, uint8x8_t r, uint8x8_t g, uint8x8_t b) {
++    int16x8_t sum = vmulq_n_s16(vreinterpretq_s16_u16(vmovl_u8(r)), w[0]);
++    sum = vmlaq_n_s16(sum, vreinterpretq_s16_u16(vmovl_u8(g)), w[1]);
++    sum = vmlaq_n_s16(sum, vreinterpretq_s16_u16(vmovl_u8(b)), w[2]);
++    int8x8_t value = vqrshrn_n_s16(sum, 6);
++    value = vmax_s8(vmin_s8(value, vdup_n_s8(240 - 128)), vdup_n_s8(16 - 128));
++    return veor_u8(vreinterpret_u8_s8(value), vdup_n_u8(0x80));
++}
++#endif
++
++// Two rows of libyuv ARGB to I420, chroma from the mean of every 2x2 block.
++void ArgbToI420(const YuvWeights& w, const uint8_t* const* rows, int width,
++                uint8_t* const* __restrict y, uint8_t* __restrict u, uint8_t* __restrict v) {
++    int x = 0;
++#if defined(__aarch64__)
++    for (; x + 16 <= width; x += 16) {
++        const uint8x16x4_t p[2] = {vld4q_u8(rows[0] + 4 * x), vld4q_u8(rows[1] + 4 * x)};
++        for (int i = 0; i < 2; ++i) {
++            vst1q_u8(y[i] + x, Luma(w, p[i].val[2], p[i].val[1], p[i].val[0]));
++        }
++        const auto mean = [&p](int c) __attribute__((always_inline)) {
++            return vrshrn_n_u16(vpadalq_u8(vpaddlq_u8(p[0].val[c]), p[1].val[c]), 2);
++        };
++        const uint8x8_t b = mean(0);
++        const uint8x8_t g = mean(1);
++        const uint8x8_t r = mean(2);
++        vst1_u8(u + x / 2, Chroma(w.u, r, g, b));
++        vst1_u8(v + x / 2, Chroma(w.v, r, g, b));
++    }
++#endif
++    for (; x < width; x += 2) {
++        int sums[3] = {2, 2, 2};
++        for (int i = 0; i < 2; ++i) {
++            for (int j = 0; j < 2; ++j) {
++                const uint8_t* pixel = rows[i] + 4 * (x + j);
++                y[i][x + j] = Luma(w, pixel[2], pixel[1], pixel[0]);
++                for (int c = 0; c < 3; ++c) sums[c] += pixel[c];
++            }
++        }
++        u[x / 2] = Chroma(w.u, sums[2] >> 2, sums[1] >> 2, sums[0] >> 2);
++        v[x / 2] = Chroma(w.v, sums[2] >> 2, sums[1] >> 2, sums[0] >> 2);
++    }
++}
++
++// Two rows of an 8 bit mosaic to I420: the bilinear demosaicing of
++// DemosaicRow(), with the luma of every pixel and the chroma of the mean of
++// every 2x2 block computed directly, without RGB in between.
++// `rows` are the row above, the two rows and the one below; each has a
++// (reflected) sample more on either side. The red samples of a 2x2 block are
++// at (kRedX, kRedY), the blue ones opposite.
++template <int kRedX, int kRedY>
++void MosaicToI420(const YuvWeights& w, const uint8_t* const* rows, int width,
++                  uint8_t* __restrict y0, uint8_t* __restrict y1, uint8_t* __restrict u,
++                  uint8_t* __restrict v) {
++    constexpr int kBlueX = 1 - kRedX;
++    constexpr int kBlueY = 1 - kRedY;
++    int x = 0;
++#if defined(__aarch64__)
++    for (; x + 32 <= width; x += 32) {
++        // Samples by row and column, both from -1 to 2.
++        uint8x16_t s[4][4];
++        for (int i = 0; i < 4; ++i) {
++            const uint8x16x2_t center = vld2q_u8(rows[i] + x);
++            s[i][0] = vld2q_u8(rows[i] + x - 1).val[0];
++            s[i][1] = center.val[0];
++            s[i][2] = center.val[1];
++            s[i][3] = vld2q_u8(rows[i] + x + 1).val[1];
++        }
++        const auto luma = [&](int px, int py) __attribute__((always_inline)) {
++            const int i = py + 1;
++            const int j = px + 1;
++            if ((px == kRedX) == (py == kRedY)) {
++                const uint8x16_t green =
++                        Average4(s[i][j - 1], s[i][j + 1], s[i - 1][j], s[i + 1][j]);
++                const uint8x16_t other = Average4(s[i - 1][j - 1], s[i - 1][j + 1],
++                                                  s[i + 1][j - 1], s[i + 1][j + 1]);
++                return py == kRedY ? Luma(w, s[i][j], green, other) : Luma(w, other, green, s[i][j]);
++            }
++            const uint8x16_t beside = vrhaddq_u8(s[i][j - 1], s[i][j + 1]);
++            const uint8x16_t above = vrhaddq_u8(s[i - 1][j], s[i + 1][j]);
++            return py == kRedY ? Luma(w, beside, s[i][j], above) : Luma(w, above, s[i][j], beside);
++        };
++        vst2q_u8(y0 + x, (uint8x16x2_t{{luma(0, 0), luma(1, 0)}}));
++        vst2q_u8(y1 + x, (uint8x16x2_t{{luma(0, 1), luma(1, 1)}}));
++
++        const auto chroma = [&](auto get) __attribute__((always_inline)) {
++            const auto color = [&](int cx, int cy) __attribute__((always_inline)) {
++                const int i = cy + 1;
++                const int j = cx + 1;
++                const int k = cy == 0 ? 3 : 0;
++                const int l = cx == 0 ? 3 : 0;
++                uint16x8_t sum = vmull_u8(get(s[i][j]), vdup_n_u8(9));
++                sum = vmlal_u8(sum, get(s[k][j]), vdup_n_u8(3));
++                sum = vmlal_u8(sum, get(s[i][l]), vdup_n_u8(3));
++                return vrshrn_n_u16(vaddw_u8(sum, get(s[k][l])), 4);
++            };
++            // The green samples are where red and blue are not.
++            constexpr int kRow1 = kRedY + 1;
++            constexpr int kRow2 = kBlueY + 1;
++            uint16x8_t sum = vmull_u8(get(s[kRow1][kBlueX + 1]), vdup_n_u8(6));
++            sum = vmlal_u8(sum, get(s[kRow2][kRedX + 1]), vdup_n_u8(6));
++            sum = vaddw_u8(sum, get(s[kRow1][kRedX * 3]));
++            sum = vaddw_u8(sum, get(s[kRow2][kBlueX * 3]));
++            sum = vaddw_u8(sum, get(s[kRedY * 3][kRedX + 1]));
++            sum = vaddw_u8(sum, get(s[kBlueY * 3][kBlueX + 1]));
++            const uint8x8_t red = color(kRedX, kRedY);
++            const uint8x8_t blue = color(kBlueX, kBlueY);
++            const uint8x8_t green = vrshrn_n_u16(sum, 4);
++            return std::make_pair(Chroma(w.u, red, green, blue),
++                                  Chroma(w.v, red, green, blue));
++        };
++        const auto low = chroma([](uint8x16_t a) { return vget_low_u8(a); });
++        const auto high = chroma([](uint8x16_t a) { return vget_high_u8(a); });
++        vst1q_u8(u + x / 2, vcombine_u8(low.first, high.first));
++        vst1q_u8(v + x / 2, vcombine_u8(low.second, high.second));
++    }
++#endif
++    for (; x < width; x += 2) {
++        const auto s = [&](int px, int py) __attribute__((always_inline)) {
++            return static_cast<int>(rows[py + 1][x + px]);
++        };
++        for (int py = 0; py < 2; ++py) {
++            for (int px = 0; px < 2; ++px) {
++                uint8_t* out = (py == 0 ? y0 : y1) + x + px;
++                const int beside = s(px - 1, py) + s(px + 1, py);
++                const int above = s(px, py - 1) + s(px, py + 1);
++                if ((px == kRedX) == (py == kRedY)) {
++                    const int green = (beside + above + 2) >> 2;
++                    const int other = (s(px - 1, py - 1) + s(px + 1, py - 1) + s(px - 1, py + 1) +
++                                       s(px + 1, py + 1) + 2) >> 2;
++                    *out = py == kRedY ? Luma(w, s(px, py), green, other)
++                                       : Luma(w, other, green, s(px, py));
++                } else {
++                    const int a = (beside + 1) >> 1;
++                    const int b = (above + 1) >> 1;
++                    *out = py == kRedY ? Luma(w, a, s(px, py), b) : Luma(w, b, s(px, py), a);
++                }
++            }
++        }
++        const auto color = [&](int cx, int cy) __attribute__((always_inline)) {
++            const int far_x = cx == 0 ? 2 : -1;
++            const int far_y = cy == 0 ? 2 : -1;
++            return (9 * s(cx, cy) + 3 * s(far_x, cy) + 3 * s(cx, far_y) + s(far_x, far_y) + 8) >> 4;
++        };
++        const int red = color(kRedX, kRedY);
++        const int blue = color(kBlueX, kBlueY);
++        const int green = (6 * s(kBlueX, kRedY) + 6 * s(kRedX, kBlueY) +
++                           s(3 * kRedX - 1, kRedY) + s(3 * kBlueX - 1, kBlueY) +
++                           s(kRedX, 3 * kRedY - 1) + s(kBlueX, 3 * kBlueY - 1) + 8) >> 4;
++        u[x / 2] = Chroma(w.u, red, green, blue);
++        v[x / 2] = Chroma(w.v, red, green, blue);
+     }
+ }
+ 
+@@ -246,6 +410,43 @@ void BinPackedRow4(const uint8_t* __restrict src, size_t stride, int width,
+ 
+ }  // namespace
+ 
++SoftIsp::SoftIsp(std::optional<int> black_level, const std::optional<ColorMatrix>& color_matrix)
++    : black_level_(black_level) {
++    // BT.601, of R, G and B; video range.
++    constexpr double kY[3] = {65.738, 129.057, 25.064};
++    constexpr double kU[3] = {-37.945, -74.494, 112.439};
++    constexpr double kV[3] = {112.439, -94.154, -18.285};
++    double matrix[3][3];
++    for (int i = 0; i < 3; ++i) {
++        for (int j = 0; j < 3; ++j) {
++            const double identity = i == j ? 1.0 : 0.0;
++            matrix[i][j] = color_matrix.has_value() ? (*color_matrix)[3 * i + j] / 1000.0 : identity;
++        }
++    }
++    const auto combined = [&matrix](const double* row, int j) {
++        return row[0] * matrix[0][j] + row[1] * matrix[1][j] + row[2] * matrix[2][j];
++    };
++    const double chroma_scale = (color_matrix.has_value() ? 1.0 : kSaturation) * 64 / 256;
++    const auto weight = [&](const double* row, int j) {
++        return static_cast<int16_t>(
++                std::clamp(std::lround(combined(row, j) * chroma_scale), -120L, 120L));
++    };
++    weights_.y[0] = static_cast<uint8_t>(std::clamp(std::lround(combined(kY, 0)), 0L, 110L));
++    weights_.y[2] = static_cast<uint8_t>(std::clamp(std::lround(combined(kY, 2)), 0L, 110L));
++    for (const int j : {0, 2}) {
++        weights_.u[j] = weight(kU, j);
++        weights_.v[j] = weight(kV, j);
++    }
++    // The sums of Chroma() have to fit in 16 bits.
++    for (int16_t* w : {weights_.u, weights_.v}) {
++        w[2] = static_cast<int16_t>(std::clamp<int>(w[2], -128 - w[0], 128 - w[0]));
++    }
++    // White stays white.
++    weights_.y[1] = static_cast<uint8_t>(220 - weights_.y[0] - weights_.y[2]);
++    weights_.u[1] = static_cast<int16_t>(-weights_.u[0] - weights_.u[2]);
++    weights_.v[1] = static_cast<int16_t>(-weights_.v[0] - weights_.v[2]);
++}
++
+ void SoftIsp::BuildLuts(const BayerFormat& bayer, const IspParams& params) {
+     if (lut_params_ == params && lut_bits_ == bayer.bits) return;
+     const int size = 1 << bayer.bits;
+@@ -330,12 +531,17 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
+             uint64_t sum = 0;
+             uint64_t over = 0;
+             for (int x = dx; x < w; x += 2 * kStatsStep) {
+-                sum += std::max(dst[x] - black, 0);
++                sum += dst[x];
+                 over += dst[x] >= clipped;
+             }
+-            worker->sums[static_cast<int>(bayer->ColorAt(dx, y))] += sum;
++            // The black level goes off the sum: cutting off each sample at
++            // black would keep only the positive half of the noise, and turn
++            // the white balance of dark frames towards the weakest colour.
++            const int samples = (w - dx + 2 * kStatsStep - 1) / (2 * kStatsStep);
++            worker->sums[static_cast<int>(bayer->ColorAt(dx, y))] +=
++                    static_cast<int64_t>(sum) - static_cast<int64_t>(black) * samples;
+             worker->clipped += over;
+-            worker->samples += (w - dx + 2 * kStatsStep - 1) / (2 * kStatsStep);
++            worker->samples += samples;
+         }
+         if (y < focus_top || y >= focus_bottom) return;
+         const BayerColor first = bayer->ColorAt(0, y);
+@@ -354,11 +560,22 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
+         worker->brightness += brightness;
+     };
+ 
++    // By the position of red in the pattern.
++    const auto convert = bayer->pattern[0] == BayerColor::kRed   ? MosaicToI420<0, 0>
++                         : bayer->pattern[1] == BayerColor::kRed ? MosaicToI420<1, 0>
++                         : bayer->pattern[2] == BayerColor::kRed ? MosaicToI420<0, 1>
++                                                                 : MosaicToI420<1, 1>;
++
+     // Processes the output rows [begin, end), both even.
+     const auto process = [&](Worker* worker, int begin, int end) {
+         worker->raw.resize(static_cast<size_t>(w) * scale);
+-        worker->argb.resize(static_cast<size_t>(out_w) * 4 * kStripRows);
+-        if (scale == 1) worker->mosaic.resize(static_cast<size_t>(w) * (kStripRows + 2));
++        // With a sample more on either side.
++        const size_t mosaic_stride = static_cast<size_t>(w) + 2;
++        if (scale == 1) {
++            worker->mosaic.resize(mosaic_stride * (kStripRows + 2));
++        } else {
++            worker->argb.resize(static_cast<size_t>(out_w) * 4 * kStripRows);
++        }
+         for (int top = begin; top < end; top += kStripRows) {
+             const int rows = std::min(kStripRows, end - top);
+             if (scale == 1) {
+@@ -367,8 +584,8 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
+                 int first_row = -1;
+                 if (top > begin) {
+                     // Two of them are left from the strip before.
+-                    std::copy_n(worker->mosaic.data() + static_cast<size_t>(kStripRows) * w, 2 * w,
+-                                worker->mosaic.data());
++                    std::copy_n(worker->mosaic.data() + kStripRows * mosaic_stride,
++                                2 * mosaic_stride, worker->mosaic.data());
+                     first_row = 1;
+                 }
+                 for (int i = first_row; i <= rows; ++i) {
+@@ -378,29 +595,32 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
+                     const bool packed = bayer->packing == BayerPacking::kMipi10;
+                     if (!packed || count) unpack(y, worker->raw.data(), worker, count);
+                     const uint16_t* raw = worker->raw.data();
+-                    uint8_t* dst = worker->mosaic.data() + static_cast<size_t>(i + 1) * w;
++                    uint8_t* dst = worker->mosaic.data() + (i + 1) * mosaic_stride + 1;
+                     const uint8_t* even = luts_[static_cast<int>(bayer->ColorAt(0, y))].data();
+                     const uint8_t* odd = luts_[static_cast<int>(bayer->ColorAt(1, y))].data();
+                     if (packed) {
+                         LookUpPacked10(frame.planes[0].data + static_cast<size_t>(y) * stride, w,
+                                        even, odd, dst);
+-                        continue;
++                    } else {
++                        for (int x = 0; x < w; x += 2) {
++                            dst[x] = even[raw[x]];
++                            dst[x + 1] = odd[raw[x + 1]];
++                        }
+                     }
+-                    for (int x = 0; x < w; x += 2) {
+-                        dst[x] = even[raw[x]];
+-                        dst[x + 1] = odd[raw[x + 1]];
++                    dst[-1] = dst[1];
++                    dst[w] = dst[w - 2];
++                }
++                for (int i = 0; i < rows; i += 2) {
++                    const uint8_t* lines[4];
++                    for (int j = 0; j < 4; ++j) {
++                        lines[j] = worker->mosaic.data() + (i + j) * mosaic_stride + 1;
+                     }
++                    uint8_t* y = out->y() + static_cast<size_t>(top + i) * out->y_stride();
++                    const size_t chroma = static_cast<size_t>((top + i) / 2) * out->uv_stride();
++                    convert(weights_, lines, w, y, y + out->y_stride(), out->u() + chroma,
++                            out->v() + chroma);
+                 }
+-                for (int i = 0; i < rows; ++i) {
+-                    const uint8_t* mid = worker->mosaic.data() + static_cast<size_t>(i + 1) * w;
+-                    const BayerColor first = bayer->ColorAt(0, top + i);
+-                    const bool red_row =
+-                            first == BayerColor::kRed || first == BayerColor::kGreenRed;
+-                    const bool green_first =
+-                            first == BayerColor::kGreenRed || first == BayerColor::kGreenBlue;
+-                    DemosaicRow(mid - w, mid, mid + w, w, red_row, green_first,
+-                                worker->argb.data() + static_cast<size_t>(i) * out_w * 4);
+-                }
++                continue;
+             } else if (scale == 4 && bayer->packing == BayerPacking::kMipi10) {
+                 for (int i = 0; i < rows; ++i) {
+                     const int y = (top + i) * scale;
+@@ -429,15 +649,13 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
+                 }
+             }
+ 
+-            uint8_t* u = out->u() + static_cast<size_t>(top / 2) * out->uv_stride();
+-            uint8_t* v = out->v() + static_cast<size_t>(top / 2) * out->uv_stride();
+-            libyuv::ARGBToI420(worker->argb.data(), out_w * 4,
+-                               out->y() + static_cast<size_t>(top) * out->y_stride(),
+-                               out->y_stride(), u, out->uv_stride(), v, out->uv_stride(), out_w,
+-                               rows);
+-            const size_t chroma = static_cast<size_t>(out->uv_stride()) * (rows / 2);
+-            for (uint8_t* plane : {u, v}) {
+-                Saturate(plane, chroma);
++            for (int i = 0; i < rows; i += 2) {
++                const uint8_t* argb = worker->argb.data() + static_cast<size_t>(i) * out_w * 4;
++                const uint8_t* const lines[2] = {argb, argb + out_w * 4};
++                uint8_t* y = out->y() + static_cast<size_t>(top + i) * out->y_stride();
++                uint8_t* const lumas[2] = {y, y + out->y_stride()};
++                const size_t chroma = static_cast<size_t>((top + i) / 2) * out->uv_stride();
++                ArgbToI420(weights_, lines, out_w, lumas, out->u() + chroma, out->v() + chroma);
+             }
+         }
+     };
+@@ -462,7 +680,7 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
+     work(&workers_[0]);
+     for (auto& thread : pool) thread.join();
+ 
+-    uint64_t sums[4] = {};
++    int64_t sums[4] = {};
+     uint64_t samples = 0;
+     uint64_t clipped_samples = 0;
+     uint64_t contrast = 0;
+@@ -474,6 +692,7 @@ bool SoftIsp::Process(const CaptureFormat& format, const CapturedFrame& frame,
+         contrast += worker.contrast;
+         brightness += worker.brightness;
+     }
++    for (int64_t& sum : sums) sum = std::max<int64_t>(sum, 0);
+     if (samples > 0) {
+         // A quarter of the samples are red, a quarter blue, half green.
+         const double range = white - black;
+diff --git a/interfaces/camera/mainline/isp/SoftIsp.h b/interfaces/camera/mainline/isp/SoftIsp.h
+index a3f4b4c..d393064 100644
+--- a/interfaces/camera/mainline/isp/SoftIsp.h
++++ b/interfaces/camera/mainline/isp/SoftIsp.h
+@@ -47,24 +47,39 @@ struct IspParams {
+     bool operator==(const IspParams&) const = default;
+ };
+ 
++// From the sensor's red, green and blue after white balance to sRGB: three rows
++// of three, in thousandths, each with a sum of 1000.
++using ColorMatrix = std::array<int, 9>;
++
++// Weights of red, green and blue for video range BT.601: luma in 1/256, chroma
++// in 1/64.
++struct YuvWeights {
++    uint8_t y[3];
++    int16_t u[3];
++    int16_t v[3];
++};
++
+ // A minimal ISP on the CPU for sensors that only deliver raw Bayer data:
+ //   1. black level, white balance and digital gain, sRGB gamma: one lookup
+ //      table per Bayer colour, from the raw sample to 8 bit;
+ //   2. bilinear demosaicing to RGB;
+-//   3. RGB to I420 (BT.601), with a little extra saturation, as there is no
+-//      colour correction matrix.
++//   3. RGB to I420 (BT.601) including the colour correction matrix, or a
++//      little extra saturation without one. The matrix belongs in front of the
++//      gamma curve; behind it, it is exact for grays, close for ordinary
++//      colours and costs nothing.
+ // Reduced output sizes average the samples of a colour in blocks of 2x2 or 4x4
+ // samples instead of demosaicing, which is much cheaper.
+ // Frames are processed in strips, by several threads.
+ // There is no lens shading correction, denoising or sharpening.
+ class SoftIsp {
+   public:
+-    // Saturation applied to the chroma planes.
++    // Saturation applied to the chroma planes without a colour matrix.
+     static constexpr double kSaturation = 1.25;
+ 
+     // `black_level` in the sensor's bit depth; nullopt: 16 at 8 bit (64 at
+     // 10 bit), common to most sensors.
+-    explicit SoftIsp(std::optional<int> black_level = std::nullopt) : black_level_(black_level) {}
++    explicit SoftIsp(std::optional<int> black_level = std::nullopt,
++                     const std::optional<ColorMatrix>& color_matrix = std::nullopt);
+ 
+     // Processes one frame of `format` (a Bayer format, see IsIspPixelFormat())
+     // into `out`, and gathers its statistics. False if the frame is unusable.
+@@ -84,7 +99,7 @@ class SoftIsp {
+         std::vector<uint16_t> raw;
+         std::vector<uint8_t> mosaic;
+         std::vector<uint8_t> argb;
+-        uint64_t sums[4] = {};
++        int64_t sums[4] = {};
+         uint64_t samples = 0;
+         uint64_t clipped = 0;
+         uint64_t contrast = 0;
+@@ -94,6 +109,7 @@ class SoftIsp {
+     void BuildLuts(const BayerFormat& bayer, const IspParams& params);
+ 
+     const std::optional<int> black_level_;
++    YuvWeights weights_;
+     IspStats stats_;
+     IspWindow focus_window_ = kCenterWindow;
+ 
+diff --git a/interfaces/camera/mainline/session/CameraDeviceSession.cpp b/interfaces/camera/mainline/session/CameraDeviceSession.cpp
+index b0baed1..1f9f7f5 100644
+--- a/interfaces/camera/mainline/session/CameraDeviceSession.cpp
++++ b/interfaces/camera/mainline/session/CameraDeviceSession.cpp
+@@ -47,6 +47,9 @@ using device::StreamBuffer;
+ // Size of the request and result metadata queues.
+ constexpr size_t kMetadataQueueSize = 1 << 20;
+ 
++// How long configureStreams() waits for the threads to finish a request.
++constexpr std::chrono::seconds kIdleTimeout{1};
++
+ // Longest time to wait for the consumer to release an output buffer.
+ constexpr int kAcquireFenceTimeoutMs = 1000;
+ 
+@@ -95,6 +98,7 @@ std::shared_ptr<CameraDeviceSession> CameraDeviceSession::Create(
+         *status = Status::INTERNAL_ERROR;
+         return nullptr;
+     }
++    session->writer_ = std::thread([raw = session.get()] { raw->RunWriter(); });
+     session->worker_ = std::thread([raw = session.get()] { raw->Run(); });
+     LOG(INFO) << session->name_ << ": session opened";
+     *status = Status::OK;
+@@ -116,7 +120,8 @@ CameraDeviceSession::CameraDeviceSession(std::string name,
+       capture_(std::move(device), std::move(pipeline),
+                description_->candidate().properties.black_level,
+                {description_->candidate().properties.focus_far,
+-                description_->candidate().properties.focus_near}),
++                description_->candidate().properties.focus_near},
++               description_->candidate().properties.color_matrix),
+       flash_control_(flash_ != nullptr) {
+     jpeg_context_.characteristics = &description_->characteristics();
+     jpeg_context_.make = ::android::base::GetProperty("ro.product.manufacturer", "");
+@@ -154,6 +159,12 @@ bool CameraDeviceSession::IsClosed() {
+     }
+     changed_.notify_all();
+     if (worker_.joinable()) worker_.join();
++    {
++        std::lock_guard<std::mutex> lock(lock_);
++        writer_stopping_ = true;
++    }
++    changed_.notify_all();
++    if (writer_.joinable()) writer_.join();
+ 
+     std::lock_guard<std::mutex> lock(lock_);
+     capture_.Stop();
+@@ -175,9 +186,11 @@ bool CameraDeviceSession::IsClosed() {
+         return ToBinderStatus(Status::ILLEGAL_ARGUMENT);
+     }
+ 
+-    std::lock_guard<std::mutex> lock(lock_);
++    std::unique_lock<std::mutex> lock(lock_);
+     if (closed_ || stopping_) return ToBinderStatus(Status::INTERNAL_ERROR);
+-    if (!queue_.empty() || busy_) {
++    // The framework may be here before the threads are back from sending the
++    // last result.
++    if (!changed_.wait_for(lock, kIdleTimeout, [&] { return IdleLocked(); })) {
+         LOG(ERROR) << name_ << ": configureStreams with requests in flight";
+         return ToBinderStatus(Status::INTERNAL_ERROR);
+     }
+@@ -197,7 +210,11 @@ bool CameraDeviceSession::IsClosed() {
+         hal.overrideFormat = format;
+         hal.producerUsage = BufferUsage::CPU_WRITE_OFTEN;
+         hal.consumerUsage = static_cast<BufferUsage>(0);
+-        hal.maxBuffers = kPipelineMaxDepth;
++        // Two batches of requests at 120 fps.
++        hal.maxBuffers =
++                config.operationMode == device::StreamConfigurationMode::CONSTRAINED_HIGH_SPEED_MODE
++                        ? 2 * kPipelineMaxDepth
++                        : kPipelineMaxDepth;
+         hal.overrideDataSpace = stream.dataSpace;
+         hal.supportOffline = false;
+         hal.enableHalBufferManager = false;
+@@ -216,7 +233,7 @@ bool CameraDeviceSession::IsClosed() {
+         it = buffer_cache_.erase(it);
+     }
+     streams_ = std::move(streams);
+-    capture_.Configure(*mode);
++    capture_.Configure(*mode, description_->PlanHighSpeed(config));
+     return ::ndk::ScopedAStatus::ok();
+ }
+ 
+@@ -241,7 +258,7 @@ bool CameraDeviceSession::IsClosed() {
+     if (closed_) return ::ndk::ScopedAStatus::ok();
+     flushing_ = true;
+     changed_.notify_all();
+-    changed_.wait(lock, [&] { return queue_.empty() && !busy_; });
++    changed_.wait(lock, [&] { return IdleLocked(); });
+     flushing_ = false;
+     return ::ndk::ScopedAStatus::ok();
+ }
+@@ -417,6 +434,7 @@ void CameraDeviceSession::Run() {
+         }
+ 
+         if (discard) {
++            DrainWriter();
+             Fail(request, ErrorCode::ERROR_REQUEST);
+         } else {
+             Process(request, depth);
+@@ -432,6 +450,7 @@ void CameraDeviceSession::Run() {
+ 
+ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_depth) {
+     if (device_lost_) {
++        DrainWriter();
+         Fail(request, ErrorCode::ERROR_REQUEST);
+         return;
+     }
+@@ -467,6 +486,7 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
+     if (!captured.ok()) {
+         LOG(ERROR) << name_ << ": request " << request.frame_number << ": "
+                    << captured.error().message();
++        DrainWriter();
+         if (captured.error().code().value() == ENODEV) {
+             // The device is gone for good.
+             device_lost_ = true;
+@@ -487,18 +507,76 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
+                                                     .readoutTimestamp = timestamp});
+     Notify({shutter});
+ 
+-    // Camera privacy: every output of the request is black.
+-    if (parsed.black) FillBlack(&frame_);
++    Metadata metadata = BuildResult(*request.settings, parsed, timestamp, pipeline_depth);
++    metadata.SetU8(ANDROID_CONTROL_AE_STATE, flash.ae_state);
++    metadata.SetU8(ANDROID_FLASH_STATE, flash.flash_state);
++    metadata.SetU8(ANDROID_CONTROL_AF_STATE, capture_.auto_focus().state());
++    metadata.SetU8(ANDROID_LENS_STATE, capture_.auto_focus().moving()
++                                               ? ANDROID_LENS_STATE_MOVING
++                                               : ANDROID_LENS_STATE_STATIONARY);
+ 
+-    const Rect region =
+-            ToCaptureCoordinates(parsed.region, description_->active_array(), frame_.size());
++    CapturedRequest handover;
++    handover.request = std::move(request);
++    handover.settings = parsed;
++    handover.metadata = std::move(metadata);
++    std::swap(handover.frame, frame_);
++    {
++        std::unique_lock<std::mutex> lock(lock_);
++        changed_.wait(lock, [&] { return !captured_.has_value(); });
++        captured_ = std::move(handover);
++        if (!spare_frames_.empty()) {
++            std::swap(frame_, spare_frames_.back());
++            spare_frames_.pop_back();
++        }
++    }
++    changed_.notify_all();
++}
++
++void CameraDeviceSession::DrainWriter() {
++    std::unique_lock<std::mutex> lock(lock_);
++    changed_.wait(lock, [&] { return !captured_.has_value() && !writing_; });
++}
++
++void CameraDeviceSession::RunWriter() {
++    while (true) {
++        CapturedRequest captured;
++        {
++            std::unique_lock<std::mutex> lock(lock_);
++            changed_.wait(lock, [&] { return writer_stopping_ || captured_.has_value(); });
++            if (!captured_.has_value()) break;
++            captured = std::move(*captured_);
++            captured_.reset();
++            writing_ = true;
++        }
++        changed_.notify_all();
++
++        WriteOutputs(captured);
++
++        {
++            std::lock_guard<std::mutex> lock(lock_);
++            writing_ = false;
++            spare_frames_.emplace_back();
++            std::swap(spare_frames_.back(), captured.frame);
++        }
++        changed_.notify_all();
++    }
++}
++
++void CameraDeviceSession::WriteOutputs(CapturedRequest& captured) {
++    PendingRequest& request = captured.request;
++    I420Image& frame = captured.frame;
++    // Camera privacy: every output of the request is black.
++    if (captured.settings.black) FillBlack(&frame);
++
++    const Rect region = ToCaptureCoordinates(captured.settings.region,
++                                             description_->active_array(), frame.size());
+     CaptureResult result;
+     result.frameNumber = request.frame_number;
+     result.inputBuffer.streamId = -1;
+     result.partialResult = 1;
+     std::vector<NotifyMsg> errors;
+     for (auto& output : request.outputs) {
+-        const bool ok = WriteOutput(output, frame_, region, *request.settings);
++        const bool ok = WriteOutput(output, frame, region, *request.settings);
+         if (!ok) {
+             NotifyMsg error;
+             error.set<NotifyMsg::Tag::error>(ErrorMsg{.frameNumber = request.frame_number,
+@@ -509,15 +587,7 @@ void CameraDeviceSession::Process(PendingRequest& request, uint8_t pipeline_dept
+         result.outputBuffers.push_back(ReturnBuffer(output, ok));
+     }
+     if (!errors.empty()) Notify(errors);
+-
+-    Metadata metadata = BuildResult(*request.settings, parsed, timestamp, pipeline_depth);
+-    metadata.SetU8(ANDROID_CONTROL_AE_STATE, flash.ae_state);
+-    metadata.SetU8(ANDROID_FLASH_STATE, flash.flash_state);
+-    metadata.SetU8(ANDROID_CONTROL_AF_STATE, capture_.auto_focus().state());
+-    metadata.SetU8(ANDROID_LENS_STATE, capture_.auto_focus().moving()
+-                                               ? ANDROID_LENS_STATE_MOVING
+-                                               : ANDROID_LENS_STATE_STATIONARY);
+-    SendResult(std::move(result), &metadata);
++    SendResult(std::move(result), &captured.metadata);
+ }
+ 
+ void CameraDeviceSession::LightFlash(bool lit) {
+diff --git a/interfaces/camera/mainline/session/CameraDeviceSession.h b/interfaces/camera/mainline/session/CameraDeviceSession.h
+index 387a7d3..f4c94c9 100644
+--- a/interfaces/camera/mainline/session/CameraDeviceSession.h
++++ b/interfaces/camera/mainline/session/CameraDeviceSession.h
+@@ -10,6 +10,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -114,6 +115,15 @@ class CameraDeviceSession : public device::BnCameraDeviceSession {
+         std::vector<OutputBuffer> outputs;
+     };
+ 
++    // A captured frame on its way to the outputs of its request.
++    struct CapturedRequest {
++        PendingRequest request;
++        RequestSettings settings;
++        I420Image frame;
++        // What is known by now of the result.
++        Metadata metadata;
++    };
++
+     // Checks a request and turns it into a PendingRequest; binder thread.
+     ::aidl::android::hardware::camera::common::Status Prepare(const device::CaptureRequest& request,
+                                                               PendingRequest* pending);
+@@ -122,7 +132,17 @@ class CameraDeviceSession : public device::BnCameraDeviceSession {
+ 
+     // Worker thread.
+     void Run();
++    // Captures the frame of a request and hands it to the writer.
+     void Process(PendingRequest& request, uint8_t pipeline_depth);
++    // Waits until the writer is done with everything.
++    void DrainWriter();
++    // Writer thread: the outputs and results, in order, while the worker
++    // converts the next frame.
++    void RunWriter();
++    void WriteOutputs(CapturedRequest& captured);
++    bool IdleLocked() const {
++        return queue_.empty() && !busy_ && !captured_.has_value() && !writing_;
++    }
+     // Lights the flash or turns it off.
+     void LightFlash(bool lit);
+     // Returns all buffers of a request with an error.
+@@ -150,6 +170,12 @@ class CameraDeviceSession : public device::BnCameraDeviceSession {
+     bool stopping_ = false;
+     bool flushing_ = false;
+     bool busy_ = false;
++    // Handed over by the worker, and whether the writer works on one.
++    std::optional<CapturedRequest> captured_;
++    bool writing_ = false;
++    bool writer_stopping_ = false;
++    // Memory of frames that were written, to use again.
++    std::vector<I420Image> spare_frames_;
+     std::deque<PendingRequest> queue_;
+     std::map<int32_t, OutputStream> streams_;
+     // Imported buffers by stream ID and buffer ID.
+@@ -161,17 +187,20 @@ class CameraDeviceSession : public device::BnCameraDeviceSession {
+     // worker is idle).
+     CaptureStream capture_;
+     I420Image frame_;
+-    I420Image scratch_;
+-    JpegContext jpeg_context_;
+-    JpegWorkspace jpeg_workspace_;
+     bool device_lost_ = false;
+     FlashControl flash_control_;
+     bool flash_lit_ = false;
+ 
++    // Only used by the writer thread.
++    I420Image scratch_;
++    JpegContext jpeg_context_;
++    JpegWorkspace jpeg_workspace_;
++
+     // Serializes results written to result_queue_ and sent to the framework.
+     std::mutex result_lock_;
+ 
+     std::thread worker_;
++    std::thread writer_;
+ };
+ 
+ }  // namespace aidl::android::hardware::camera::mainline
+diff --git a/interfaces/camera/mainline/session/CaptureStream.cpp b/interfaces/camera/mainline/session/CaptureStream.cpp
+index 0934565..59adb8c 100644
+--- a/interfaces/camera/mainline/session/CaptureStream.cpp
++++ b/interfaces/camera/mainline/session/CaptureStream.cpp
+@@ -32,6 +32,9 @@ constexpr int kMaxSkippedFrames = 4;
+ // came on, plus its settling time).
+ constexpr int kMaxStaleFrames = 30;
+ 
++// Capture buffers above 30 fps, where a short delay is several frames.
++constexpr uint32_t kFastBuffers = 8;
++
+ // Shortest time to wait for a frame; some devices take a while to deliver the
+ // first one after streaming starts.
+ constexpr std::chrono::milliseconds kMinFrameTimeout{1500};
+@@ -52,13 +55,14 @@ bool SameInterval(const Fraction& a, const Fraction& b) {
+ CaptureStream::CaptureStream(std::unique_ptr<VideoDevice> device,
+                              std::unique_ptr<PipelineController> pipeline,
+                              std::optional<int> black_level,
+-                             const AutoFocus::Limits& focus_limits)
++                             const AutoFocus::Limits& focus_limits,
++                             const std::optional<ColorMatrix>& color_matrix)
+     : device_(std::move(device)),
+       pipeline_(std::move(pipeline)),
+       sensor_(pipeline_ != nullptr ? pipeline_->sensor()
+                                    : static_cast<ControlDevice*>(device_.get())),
+       controls_(sensor_),
+-      isp_(black_level),
++      isp_(black_level, color_matrix),
+       isp_3a_(sensor_),
+       auto_focus_(pipeline_ != nullptr ? pipeline_->lens() : nullptr, focus_limits) {}
+ 
+@@ -66,9 +70,11 @@ CaptureStream::~CaptureStream() {
+     Stop();
+ }
+ 
+-void CaptureStream::Configure(const CaptureMode& mode) {
++void CaptureStream::Configure(const CaptureMode& mode,
++                              const std::optional<CaptureMode>& high_speed) {
+     Stop();
+-    mode_ = mode;
++    mode_ = normal_mode_ = mode;
++    high_speed_mode_ = high_speed;
+     frame_size_ = mode.size;
+     format_.reset();
+     interval_ = {};
+@@ -76,6 +82,17 @@ void CaptureStream::Configure(const CaptureMode& mode) {
+ }
+ 
+ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
++    const CaptureMode& wanted = high_speed_mode_.has_value() &&
++                                                settings.fps_range[1] >
++                                                        StreamPlanner::kMaxNormalFrameRate
++                                        ? *high_speed_mode_
++                                        : normal_mode_;
++    if (wanted.fourcc != mode_.fourcc || wanted.size != mode_.size) {
++        Stop();
++        mode_ = wanted;
++        format_.reset();
++        raw_ = IsIspPixelFormat(mode_.fourcc);
++    }
+     const Fraction target = ChooseFrameInterval(mode_.intervals, settings.fps_range[1]);
+ 
+     if (!device_->IsStreaming() || !SameInterval(target, interval_)) {
+@@ -103,7 +120,9 @@ Result<void> CaptureStream::Prepare(const RequestSettings& settings) {
+             LOG(DEBUG) << applied.error().message();
+         }
+         interval_ = target;
+-        if (auto started = device_->StartStreaming(kPipelineMaxDepth); !started.ok()) {
++        const uint32_t buffers =
++                target.ToNanoseconds() < 1'000'000'000LL / 31 ? kFastBuffers : kPipelineMaxDepth;
++        if (auto started = device_->StartStreaming(buffers); !started.ok()) {
+             return started.error();
+         }
+         if (raw_) {
+diff --git a/interfaces/camera/mainline/session/CaptureStream.h b/interfaces/camera/mainline/session/CaptureStream.h
+index ad8473a..952f0d1 100644
+--- a/interfaces/camera/mainline/session/CaptureStream.h
++++ b/interfaces/camera/mainline/session/CaptureStream.h
+@@ -29,16 +29,20 @@ class CaptureStream {
+     // `pipeline` is set for a sensor behind a media controller; the pipeline
+     // is configured before the video node, and the sensor gets the camera
+     // controls. Raw Bayer capture modes go through the software ISP, with
+-    // `black_level` (see SoftIsp), and `focus_limits` to auto focus.
++    // `black_level` and `color_matrix` (see SoftIsp), and `focus_limits` to auto focus.
+     CaptureStream(std::unique_ptr<VideoDevice> device,
+                   std::unique_ptr<PipelineController> pipeline = nullptr,
+                   std::optional<int> black_level = std::nullopt,
+-                  const AutoFocus::Limits& focus_limits = AutoFocus::Limits());
++                  const AutoFocus::Limits& focus_limits = AutoFocus::Limits(),
++                  const std::optional<ColorMatrix>& color_matrix = std::nullopt);
+     ~CaptureStream();
+ 
+     // Sets the capture mode for the next frames. Stops streaming; the next
+     // Capture() starts again.
+-    void Configure(const CaptureMode& mode);
++    // `high_speed` takes over while requests ask for more than
++    // StreamPlanner::kMaxNormalFrameRate.
++    void Configure(const CaptureMode& mode,
++                   const std::optional<CaptureMode>& high_speed = std::nullopt);
+ 
+     // Applies the settings of a request, (re)starting streaming if needed
+     // (e.g. the frame interval has to change).
+@@ -73,7 +77,10 @@ class CaptureStream {
+     bool raw_ = false;
+     // Differs from the mode's size when a pipeline stage scales.
+     Size frame_size_;
++    // The mode in use, and the two to choose from.
+     CaptureMode mode_;
++    CaptureMode normal_mode_;
++    std::optional<CaptureMode> high_speed_mode_;
+     std::optional<CaptureFormat> format_;
+     Fraction interval_;
+ };
+diff --git a/interfaces/camera/mainline/session/RequestSettings.cpp b/interfaces/camera/mainline/session/RequestSettings.cpp
+index f98644f..5c3d4c5 100644
+--- a/interfaces/camera/mainline/session/RequestSettings.cpp
++++ b/interfaces/camera/mainline/session/RequestSettings.cpp
+@@ -29,9 +29,12 @@ RequestSettings ParseSettings(const Metadata& settings, const CameraDescription&
+     RequestSettings parsed;
+ 
+     const auto fps = settings.GetI32s(ANDROID_CONTROL_AE_TARGET_FPS_RANGE);
+-    const auto& ranges = description.fps_ranges();
+-    if (fps.size() == 2 && std::find(ranges.begin(), ranges.end(),
+-                                     std::array<int32_t, 2>{fps[0], fps[1]}) != ranges.end()) {
++    const auto known = [&](const std::vector<std::array<int32_t, 2>>& ranges) {
++        return std::find(ranges.begin(), ranges.end(),
++                         std::array<int32_t, 2>{fps[0], fps[1]}) != ranges.end();
++    };
++    if (fps.size() == 2 &&
++        (known(description.fps_ranges()) || known(description.high_speed_fps_ranges()))) {
+         parsed.fps_range = {fps[0], fps[1]};
+     } else {
+         parsed.fps_range = DefaultFpsRange(description, /*fixed=*/false);
+diff --git a/interfaces/camera/mainline/tests/CameraDescriptionTest.cpp b/interfaces/camera/mainline/tests/CameraDescriptionTest.cpp
+index 01d9de5..ea965b2 100644
+--- a/interfaces/camera/mainline/tests/CameraDescriptionTest.cpp
++++ b/interfaces/camera/mainline/tests/CameraDescriptionTest.cpp
+@@ -255,6 +255,35 @@ TEST(PlanStreamsTest, Rejected) {
+     reject(high_speed);
+ }
+ 
++TEST(PlanStreamsTest, HighSpeed) {
++    CameraCandidate candidate = Webcam(true);
++    candidate.formats[1].sizes = {{1920, 1080, {{1, 60}, {1, 30}}}, {1280, 720, {{1, 120}}}};
++    auto description = CameraDescription::Create(candidate);
++    ASSERT_NE(description, nullptr);
++    const Metadata& m = description->characteristics();
++    EXPECT_EQ(m.GetI32s(ANDROID_CONTROL_AVAILABLE_HIGH_SPEED_VIDEO_CONFIGURATIONS),
++              (std::vector<int32_t>{1280, 720, 30, 120, 4, 1280, 720, 120, 120, 4}));
++    EXPECT_EQ(U8s(m, ANDROID_REQUEST_AVAILABLE_CAPABILITIES),
++              (std::vector<uint8_t>{
++                      ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE,
++                      ANDROID_REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO}));
++    for (const auto& range : description->fps_ranges()) EXPECT_LE(range[1], 60);
++
++    std::string why;
++    auto config = Config({MakeStream(0, 1280, 720, PixelFormat::IMPLEMENTATION_DEFINED),
++                          MakeStream(1, 1280, 720, PixelFormat::IMPLEMENTATION_DEFINED)});
++    auto mode = description->PlanStreams(config, &why);
++    ASSERT_TRUE(mode.has_value()) << why;
++    EXPECT_EQ(mode->size, (Size{1920, 1080}));
++    config.operationMode = StreamConfigurationMode::CONSTRAINED_HIGH_SPEED_MODE;
++    mode = description->PlanStreams(config, &why);
++    ASSERT_TRUE(mode.has_value()) << why;
++    EXPECT_EQ(mode->size, (Size{1280, 720}));
++    config.streams[1].width = 640;
++    config.streams[1].height = 480;
++    EXPECT_FALSE(description->PlanStreams(config, &why).has_value());
++}
++
+ TEST(PlanStreamsTest, AdvertisedRgb) {
+     CameraCandidate candidate = Webcam();
+     candidate.advertise_rgb = true;
+diff --git a/interfaces/camera/mainline/tests/IspTest.cpp b/interfaces/camera/mainline/tests/IspTest.cpp
+index 43a19aa..13b0b73 100644
+--- a/interfaces/camera/mainline/tests/IspTest.cpp
++++ b/interfaces/camera/mainline/tests/IspTest.cpp
+@@ -3,6 +3,10 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ 
++#include <vector>
++#include <optional>
++#include <cmath>
++#include <array>
+ #include <linux/videodev2.h>
+ #include <system/camera_metadata.h>
+ 
+@@ -163,19 +167,19 @@ class SoftIspTest : public ::testing::Test {
+         format.planes = {{kWidth, kWidth * kHeight}};
+         CapturedFrame frame;
+         frame.planes = {{data_.data(), data_.size()}};
+-        ASSERT_TRUE(isp_.Process(format, frame, params, &image_, scale));
++        ASSERT_TRUE(isp_->Process(format, frame, params, &image_, scale));
+     }
+ 
+     static constexpr int kWidth = 64;
+     static constexpr int kHeight = 48;
+-    SoftIsp isp_;
++    std::optional<SoftIsp> isp_{std::in_place};
+     std::vector<uint8_t> data_;
+     I420Image image_;
+ };
+ 
+ TEST_F(SoftIspTest, Gray) {
+     Run(128, 128, 128);
+-    const IspStats& stats = isp_.stats();
++    const IspStats& stats = isp_->stats();
+     ASSERT_TRUE(stats.valid);
+     // (128 - 16) / (255 - 16)
+     EXPECT_NEAR(stats.red, 0.4686, 0.001);
+@@ -190,22 +194,104 @@ TEST_F(SoftIspTest, Gray) {
+     EXPECT_NEAR(image_.v()[0], 128, 2);
+ }
+ 
++// The colours end up in the right place for every order of the samples.
++TEST(SoftIspColorTest, AnyPattern) {
++    for (const uint32_t fourcc :
++         {V4L2_PIX_FMT_SBGGR8, V4L2_PIX_FMT_SGBRG8, V4L2_PIX_FMT_SGRBG8, V4L2_PIX_FMT_SRGGB8}) {
++        // A vectorized part and a rest.
++        constexpr int kWidth = 72;
++        constexpr int kHeight = 48;
++        const auto data = Mosaic(*GetBayerFormat(fourcc), kWidth, kHeight, 255, 16, 16);
++        CaptureFormat format;
++        format.fourcc = fourcc;
++        format.width = kWidth;
++        format.height = kHeight;
++        format.planes = {{kWidth, kWidth * kHeight}};
++        CapturedFrame frame;
++        frame.planes = {{data.data(), data.size()}};
++        SoftIsp isp;
++        I420Image image;
++        ASSERT_TRUE(isp.Process(format, frame, {}, &image));
++        // Pure red in BT.601, with the chroma up by kSaturation.
++        for (int i = 0; i < kWidth * kHeight; ++i) ASSERT_NEAR(image.y()[i], 82, 1);
++        for (int i = 0; i < image.uv_stride() * kHeight / 2; ++i) {
++            ASSERT_NEAR(image.u()[i], 80, 2);
++            ASSERT_EQ(image.v()[i], 240);
++        }
++    }
++}
++
++// The matrix applies to the gamma encoded colours, at every scale; grays stay.
++TEST_F(SoftIspTest, ColorMatrix) {
++    constexpr ColorMatrix kMatrix = {2027, -1229, 202, -335, 1462, -127, -91, -1049, 2140};
++    const auto encode = [](int sample) {
++        const double linear = (sample - 16) / 239.0;
++        return 255 * (linear <= 0.0031308 ? 12.92 * linear
++                                          : 1.055 * std::pow(linear, 1 / 2.4) - 0.055);
++    };
++    isp_.emplace(std::nullopt, kMatrix);
++    for (const int scale : {1, 2, 4}) {
++        for (const auto& [red, green, blue] : std::vector<std::array<uint8_t, 3>>{
++                     {128, 128, 128}, {255, 255, 255}, {110, 90, 80}, {60, 80, 100}}) {
++            Run(red, green, blue, {}, scale);
++            const double in[3] = {encode(red), encode(green), encode(blue)};
++            double out[3];
++            for (int i = 0; i < 3; ++i) {
++                out[i] = (kMatrix[3 * i] * in[0] + kMatrix[3 * i + 1] * in[1] +
++                          kMatrix[3 * i + 2] * in[2]) / 1000;
++            }
++            const double y = 16 + (65.738 * out[0] + 129.057 * out[1] + 25.064 * out[2]) / 256;
++            const double u = 128 + (-37.945 * out[0] - 74.494 * out[1] + 112.439 * out[2]) / 256;
++            const double v = 128 + (112.439 * out[0] - 94.154 * out[1] - 18.285 * out[2]) / 256;
++            EXPECT_NEAR(image_.y()[0], y, 2);
++            EXPECT_NEAR(image_.u()[0], u, 3);
++            EXPECT_NEAR(image_.v()[0], v, 3);
++            if (red == green && green == blue) {
++                EXPECT_EQ(image_.u()[0], 128);
++                EXPECT_EQ(image_.v()[0], 128);
++            }
++        }
++    }
++}
++
++// Noise around black does not count as light.
++TEST_F(SoftIspTest, NoiseInTheDark) {
++    data_.resize(kWidth * kHeight);
++    // By 8x8 blocks (the statistics skip some) 10 below and 14 above black: 2
++    // on average.
++    for (int y = 0; y < kHeight; ++y) {
++        for (int x = 0; x < kWidth; ++x) {
++            data_[y * kWidth + x] = (x / 8 + y / 8) % 2 != 0 ? 16 + 14 : 16 - 10;
++        }
++    }
++    CaptureFormat format;
++    format.fourcc = V4L2_PIX_FMT_SGRBG8;
++    format.width = kWidth;
++    format.height = kHeight;
++    format.planes = {{kWidth, kWidth * kHeight}};
++    CapturedFrame frame;
++    frame.planes = {{data_.data(), data_.size()}};
++    ASSERT_TRUE(isp_->Process(format, frame, {}, &image_));
++    EXPECT_NEAR(isp_->stats().red, 2.0 / 239, 1e-6);
++    EXPECT_NEAR(isp_->stats().blue, 2.0 / 239, 1e-6);
++}
++
+ TEST_F(SoftIspTest, WhiteBalanceGains) {
+     // Too red and not blue enough, until balanced.
+     Run(200, 100, 50);
+     const uint8_t v_unbalanced = image_.v()[0];
+-    EXPECT_GT(isp_.stats().red, isp_.stats().green);
+-    EXPECT_LT(isp_.stats().blue, isp_.stats().green);
++    EXPECT_GT(isp_->stats().red, isp_->stats().green);
++    EXPECT_LT(isp_->stats().blue, isp_->stats().green);
+ 
+     IspParams params;
+-    params.red_gain = isp_.stats().green / isp_.stats().red;
+-    params.blue_gain = isp_.stats().green / isp_.stats().blue;
++    params.red_gain = isp_->stats().green / isp_->stats().red;
++    params.blue_gain = isp_->stats().green / isp_->stats().blue;
+     Run(200, 100, 50, params);
+     EXPECT_LT(image_.v()[0], v_unbalanced);
+     EXPECT_NEAR(image_.u()[0], 128, 3);
+     EXPECT_NEAR(image_.v()[0], 128, 3);
+     // The statistics do not depend on the gains.
+-    EXPECT_GT(isp_.stats().red, isp_.stats().green);
++    EXPECT_GT(isp_->stats().red, isp_->stats().green);
+ }
+ 
+ TEST_F(SoftIspTest, Scaled) {
+@@ -213,19 +299,20 @@ TEST_F(SoftIspTest, Scaled) {
+     const uint8_t y = image_.y()[0];
+     const uint8_t u = image_.u()[0];
+     const uint8_t v = image_.v()[0];
+-    const IspStats stats = isp_.stats();
++    const IspStats stats = isp_->stats();
+     for (const int scale : {2, 4}) {
+         Run(200, 100, 50, {}, scale);
+         ASSERT_EQ(image_.width(), kWidth / scale);
+         ASSERT_EQ(image_.height(), kHeight / scale);
+         for (int i = 0; i < image_.width() * image_.height(); ++i) ASSERT_EQ(image_.y()[i], y);
+         for (int i = 0; i < image_.uv_stride() * image_.height() / 2; ++i) {
+-            ASSERT_EQ(image_.u()[i], u);
+-            ASSERT_EQ(image_.v()[i], v);
++            // Without RGB in between at full size.
++            ASSERT_NEAR(image_.u()[i], u, 2);
++            ASSERT_NEAR(image_.v()[i], v, 2);
+         }
+-        EXPECT_DOUBLE_EQ(isp_.stats().red, stats.red);
+-        EXPECT_DOUBLE_EQ(isp_.stats().green, stats.green);
+-        EXPECT_DOUBLE_EQ(isp_.stats().blue, stats.blue);
++        EXPECT_DOUBLE_EQ(isp_->stats().red, stats.red);
++        EXPECT_DOUBLE_EQ(isp_->stats().green, stats.green);
++        EXPECT_DOUBLE_EQ(isp_->stats().blue, stats.blue);
+     }
+ }
+ 
+@@ -272,7 +359,7 @@ TEST(SoftIspLargeTest, Mipi10) {
+ 
+ TEST_F(SoftIspTest, Clipped) {
+     Run(255, 255, 255);
+-    EXPECT_EQ(isp_.stats().saturated, 1.0);
++    EXPECT_EQ(isp_->stats().saturated, 1.0);
+ }
+ 
+ TEST_F(SoftIspTest, ShortFrame) {
+@@ -284,7 +371,7 @@ TEST_F(SoftIspTest, ShortFrame) {
+     std::vector<uint8_t> data(kWidth);
+     CapturedFrame frame;
+     frame.planes = {{data.data(), data.size()}};
+-    EXPECT_FALSE(isp_.Process(format, frame, {}, &image_));
++    EXPECT_FALSE(isp_->Process(format, frame, {}, &image_));
+ }
+ 
+ IspStats Stats(double luminance, double saturated = 0.0) {
+diff --git a/interfaces/camera/mainline/tests/PropertiesTest.cpp b/interfaces/camera/mainline/tests/PropertiesTest.cpp
+index da673fc..29dc50e 100644
+--- a/interfaces/camera/mainline/tests/PropertiesTest.cpp
++++ b/interfaces/camera/mainline/tests/PropertiesTest.cpp
+@@ -51,6 +51,18 @@ TEST_F(DevicePropertiesTest, InvalidValueFallsThrough) {
+     EXPECT_EQ(Load({"video0", "card"}).internal, true);
+ }
+ 
++TEST_F(DevicePropertiesTest, ColorMatrix) {
++    const std::string name = "vendor.camera.device.sensor.color_matrix";
++    values_[name] = "1500,-600,100, -200,1400,-200, 0,-700,1700";
++    EXPECT_EQ(Load({"sensor"}).color_matrix,
++              (std::array<int, 9>{1500, -600, 100, -200, 1400, -200, 0, -700, 1700}));
++    // Too short, not a number, and a row that would tint white.
++    for (const char* invalid : {"1000,0,0", "1000,0,0,0,x,0,0,0,1000", "1100,0,0,0,1000,0,0,0,1000"}) {
++        values_[name] = invalid;
++        EXPECT_FALSE(Load({"sensor"}).color_matrix.has_value()) << invalid;
++    }
++}
++
+ TEST_F(DevicePropertiesTest, FlashLed) {
+     values_["vendor.camera.device.a.flash_led"] = "white:flash, yellow:flash";
+     values_["vendor.camera.device.b.flash_led"] = "none";
+diff --git a/interfaces/camera/mainline/tests/StreamPlannerTest.cpp b/interfaces/camera/mainline/tests/StreamPlannerTest.cpp
+index f516f6a..d3ce9f2 100644
+--- a/interfaces/camera/mainline/tests/StreamPlannerTest.cpp
++++ b/interfaces/camera/mainline/tests/StreamPlannerTest.cpp
+@@ -120,6 +120,29 @@ TEST(StreamPlannerTest, FrameRates) {
+     EXPECT_EQ(ntsc.FrameRates(), (std::vector<int32_t>{30}));
+ }
+ 
++TEST(StreamPlannerTest, HighSpeedModesAreSeparate) {
++    StreamPlanner planner({Format(V4L2_PIX_FMT_SBGGR10P,
++                                  {Frame(4096, 3072, {{1, 25}}),
++                                   Frame(1920, 1080, {{1, 60}, {1, 30}, {1, 24}}),
++                                   Frame(1280, 720, {{1, 120}})})});
++    EXPECT_EQ(planner.Modes().size(), 2u);
++    EXPECT_EQ(planner.FrameRates(), (std::vector<int32_t>{24, 25, 30, 60}));
++    // Not for ordinary use, even though it is the smallest that fits.
++    auto mode = planner.Plan({{1280, 720}});
++    ASSERT_TRUE(mode.has_value());
++    EXPECT_EQ(mode->size, (Size{1920, 1080}));
++    mode = planner.PlanHighSpeed({{1280, 720}, {640, 480}});
++    ASSERT_TRUE(mode.has_value());
++    EXPECT_EQ(mode->size, (Size{1280, 720}));
++    EXPECT_EQ(StreamPlanner::MaxFrameRate(*mode), 120);
++    EXPECT_FALSE(planner.PlanHighSpeed({{1920, 1080}}).has_value());
++
++    // Nothing else to use.
++    StreamPlanner only({Format(V4L2_PIX_FMT_YUYV, {Frame(320, 240, {{1, 120}})})});
++    EXPECT_EQ(only.Modes().size(), 1u);
++    EXPECT_TRUE(only.HighSpeedModes().empty());
++}
++
+ TEST(StreamPlannerTest, Empty) {
+     StreamPlanner planner({});
+     EXPECT_TRUE(planner.OutputSizes().empty());

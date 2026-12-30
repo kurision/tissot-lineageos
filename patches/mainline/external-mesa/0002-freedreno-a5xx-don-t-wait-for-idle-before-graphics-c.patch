@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: druby-luke <11366524+druby-luke@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:28:29 +0545
+Subject: [PATCH] freedreno/a5xx: don't wait for idle before graphics constants
+ on A506
+
+The wait also ordered streamout, so wait before and after each streamout draw
+instead.
+
+From salaman/tsv-lineage.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/gallium/drivers/freedreno/a5xx/fd5_draw.c | 11 +++++++++++
+ src/gallium/drivers/freedreno/ir3/ir3_const.h | 18 +++++++++++++-----
+ 2 files changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+index 9e8314bf..e6570e4c 100644
+--- a/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
++++ b/src/gallium/drivers/freedreno/a5xx/fd5_draw.c
+@@ -112,6 +112,12 @@ fd5_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
+    emit.binning_pass = false;
+    emit.dirty = dirty;
+ 
++   /* Streamout may overwrite a buffer that an earlier draw still reads, and GL
++    * asks for no barrier.
++    */
++   if (vp->stream_output.num_outputs && ctx->streamout.num_targets)
++      fd_wfi(ctx->batch, ctx->batch->draw);
++
+    draw_impl(ctx, ctx->batch->draw, &emit, index_offset);
+ 
+    /* and now binning pass: */
+@@ -131,6 +137,11 @@ fd5_draw_vbo(struct fd_context *ctx, const struct pipe_draw_info *info,
+             fd5_event_write(ctx->batch, ring, FLUSH_SO_0 + i, false);
+          }
+       }
++
++      /* The next draw may read what this one wrote, as vertices or constants,
++       * and GL asks for no barrier.
++       */
++      OUT_WFI5(ring);
+    }
+ 
+    fd_context_all_clean(ctx);
+diff --git a/src/gallium/drivers/freedreno/ir3/ir3_const.h b/src/gallium/drivers/freedreno/ir3/ir3_const.h
+index b4167937..4f2ab667 100644
+--- a/src/gallium/drivers/freedreno/ir3/ir3_const.h
++++ b/src/gallium/drivers/freedreno/ir3/ir3_const.h
+@@ -55,7 +55,8 @@ emit_const_asserts(const struct ir3_shader_variant *v, uint32_t regid,
+ }
+ 
+ static void
+-ring_wfi(struct fd_batch *batch, struct fd_ringbuffer *ring) assert_dt
++ring_wfi(struct fd_batch *batch, struct fd_ringbuffer *ring,
++         mesa_shader_stage stage) assert_dt
+ {
+    /* when we emit const state via ring (IB2) we need a WFI, but when
+     * it is emit'd via stateobj, we don't
+@@ -63,6 +64,13 @@ ring_wfi(struct fd_batch *batch, struct fd_ringbuffer *ring) assert_dt
+    if (is_stateobj(ring))
+       return;
+ 
++   /* In tests on A506 with other constants for every draw, draws that were
++    * still running kept their own, so the graphics stages don't wait. The
++    * order around streamout is kept in fd5_draw_vbo().
++    */
++   if (batch->ctx->screen->gpu_id == 506 && !mesa_shader_stage_is_compute(stage))
++      return;
++
+    fd_wfi(batch, ring);
+ }
+ 
+@@ -448,7 +456,7 @@ emit_common_consts(const struct ir3_shader_variant *v,
+       constbuf = &ctx->constbuf[t];
+       shader_dirty = !!(dirty & FD_DIRTY_SHADER_PROG);
+ 
+-      ring_wfi(ctx->batch, ring);
++      ring_wfi(ctx->batch, ring, v->type);
+ 
+       ir3_emit_user_consts(v, ring, constbuf);
+       ir3_emit_ubos(ctx, v, ring, constbuf);
+@@ -458,7 +466,7 @@ emit_common_consts(const struct ir3_shader_variant *v,
+ 
+    if (dirty & (FD_DIRTY_SHADER_PROG | FD_DIRTY_SHADER_IMAGE)) {
+       struct fd_shaderimg_stateobj *si = &ctx->shaderimg[t];
+-      ring_wfi(ctx->batch, ring);
++      ring_wfi(ctx->batch, ring, v->type);
+       ir3_emit_image_dims(ctx->screen, v, ring, si);
+    }
+ }
+@@ -572,7 +580,7 @@ ir3_emit_vs_consts(const struct ir3_shader_variant *v,
+ 
+    /* emit driver params every time: */
+    if (info && v->need_driver_params) {
+-      ring_wfi(ctx->batch, ring);
++      ring_wfi(ctx->batch, ring, v->type);
+ 
+       struct ir3_driver_params_vs p =
+          ir3_build_driver_params_vs(ctx, info, draw, 0, v->key.ucp_enables);
+@@ -633,7 +641,7 @@ ir3_emit_cs_driver_params(const struct ir3_shader_variant *v,
+    if (size > 0 &&
+        ir3_const_can_upload(&const_state->allocs, IR3_CONST_ALLOC_DRIVER_PARAMS,
+                             v->constlen)) {
+-      ring_wfi(ctx->batch, ring);
++      ring_wfi(ctx->batch, ring, v->type);
+ 
+       struct ir3_driver_params_cs compute_params = ir3_build_driver_params_cs(v, info);
+ 

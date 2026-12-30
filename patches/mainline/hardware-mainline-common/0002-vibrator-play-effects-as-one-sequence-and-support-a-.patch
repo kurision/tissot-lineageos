@@ -1,0 +1,692 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Wed, 30 Dec 2026 03:28:42 +0545
+Subject: [PATCH] vibrator: play effects as one sequence and support a start
+ amplitude
+
+A player thread runs the steps of an effect, a composition or a waveform, so
+that a new one replaces the old one at once. A motor that only turns above a
+part of its range can set vendor.vibrator.start_amplitude; the amplitudes are
+spread over the rest.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ interfaces/vibrator/mainline/AGENTS.md        |   2 +
+ interfaces/vibrator/mainline/README.md        |   4 +
+ interfaces/vibrator/mainline/Vibrator.cpp     | 373 ++++++++++--------
+ .../mainline/include/vibrator-impl/Vibrator.h |  34 +-
+ 4 files changed, 244 insertions(+), 169 deletions(-)
+
+diff --git a/interfaces/vibrator/mainline/AGENTS.md b/interfaces/vibrator/mainline/AGENTS.md
+index d5f99ae..643341b 100644
+--- a/interfaces/vibrator/mainline/AGENTS.md
++++ b/interfaces/vibrator/mainline/AGENTS.md
+@@ -40,6 +40,8 @@ It drives haptic controllers exposed via the Linux Input force-feedback (EV_FF)
+ | `vendor.vibrator.resonant_frequency_hz` | Actuator resonant frequency in Hz |
+ | `vendor.vibrator.q_factor` | Actuator Q factor |
+ | `vendor.vibrator.effect.*.duration_ms` | Custom effect durations (click, tick, thud, etc.) |
++| `vendor.vibrator.effect.{click,tick}.amplitude` | Amplitude of the click and tick effects, 0 to 1 |
++| `vendor.vibrator.start_amplitude` | Share of the full drive at which the motor starts to turn, 0 to 1. Amplitudes are spread over the range above it |
+ 
+ ## Coding Conventions
+ 
+diff --git a/interfaces/vibrator/mainline/README.md b/interfaces/vibrator/mainline/README.md
+index 59451ff..576f26a 100644
+--- a/interfaces/vibrator/mainline/README.md
++++ b/interfaces/vibrator/mainline/README.md
+@@ -70,6 +70,10 @@ Custom effect durations can be set via Android properties:
+ adb shell setprop vendor.vibrator.effect.click.duration_ms 30
+ adb shell setprop vendor.vibrator.effect.tick.duration_ms 15
+ adb shell setprop vendor.vibrator.effect.thud.duration_ms 50
++adb shell setprop vendor.vibrator.effect.click.amplitude 1.0
++adb shell setprop vendor.vibrator.effect.tick.amplitude 1.0
++# The motor only turns from this share of the full drive
++adb shell setprop vendor.vibrator.start_amplitude 0.7
+ ```
+ 
+ ### Hardware Parameters
+diff --git a/interfaces/vibrator/mainline/Vibrator.cpp b/interfaces/vibrator/mainline/Vibrator.cpp
+index 772183f..cdc37eb 100644
+--- a/interfaces/vibrator/mainline/Vibrator.cpp
++++ b/interfaces/vibrator/mainline/Vibrator.cpp
+@@ -16,6 +16,7 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cmath>
+ #include <cstdint>
+ #include <filesystem>
+@@ -33,6 +34,11 @@ static constexpr int32_t kComposeSizeMax = 256;
+ 
+ static constexpr int32_t kErrorInvalidDuration = 1;
+ 
++static constexpr int32_t kRampStepMs = 20;
++static constexpr int32_t kEffectMarginMs = 100;
++static constexpr int32_t kStepMaxMs = 60000;
++static constexpr float kMinAmplitude = 0.25f;
++
+ static constexpr const char* kPropertyDevice = "vendor.vibrator.device";
+ static constexpr const char* kPropertyResonantFrequency = "vendor.vibrator.resonant_frequency_hz";
+ static constexpr const char* kPropertyQFactor = "vendor.vibrator.q_factor";
+@@ -48,6 +54,7 @@ static bool getFloatProperty(const std::string& key, float* out) {
+ Vibrator::Vibrator() = default;
+ 
+ Vibrator::~Vibrator() {
++    std::lock_guard lock(mMutex);
+     stopEffect();
+ }
+ 
+@@ -69,6 +76,10 @@ bool Vibrator::init() {
+ void Vibrator::loadProperties() {
+     getFloatProperty(kPropertyResonantFrequency, &mCachedResonantFrequency);
+     getFloatProperty(kPropertyQFactor, &mCachedQFactor);
++    getFloatProperty("vendor.vibrator.effect.click.amplitude", &mCachedClickAmplitude);
++    getFloatProperty("vendor.vibrator.effect.tick.amplitude", &mCachedTickAmplitude);
++    getFloatProperty("vendor.vibrator.start_amplitude", &mCachedStartAmplitude);
++    mCachedStartAmplitude = std::clamp(mCachedStartAmplitude, 0.0f, 1.0f);
+ 
+     mCachedClickDuration = ::android::base::GetIntProperty<int32_t>(
+             "vendor.vibrator.effect.click.duration_ms", 30);
+@@ -211,6 +222,8 @@ uint16_t Vibrator::amplitudeToMagnitude(float amplitude) const {
+     if (amplitude > 1.0f) {
+         amplitude = 1.0f;
+     }
++    // Some motors do not turn below a certain voltage: spread the amplitudes over the rest
++    amplitude = mCachedStartAmplitude + (1.0f - mCachedStartAmplitude) * amplitude;
+     return static_cast<uint16_t>(amplitude * UINT16_MAX);
+ }
+ 
+@@ -227,6 +240,20 @@ float Vibrator::getAmplitudeForStrength(EffectStrength strength) const {
+     }
+ }
+ 
++float Vibrator::getEffectAmplitude(Effect effect) const {
++    switch (effect) {
++        case Effect::CLICK:
++        case Effect::DOUBLE_CLICK:
++            return mCachedClickAmplitude;
++        case Effect::TICK:
++        case Effect::POP:
++        case Effect::TEXTURE_TICK:
++            return mCachedTickAmplitude;
++        default:
++            return 1.0f;
++    }
++}
++
+ int32_t Vibrator::getEffectDurationMs(Effect effect) const {
+     switch (effect) {
+         case Effect::CLICK:
+@@ -269,9 +296,9 @@ int32_t Vibrator::getPrimitiveDurationMs(CompositePrimitive primitive) const {
+         case CompositePrimitive::NOOP:
+             return 0;
+         case CompositePrimitive::CLICK:
+-            return 30;
++            return mCachedClickDuration;
+         case CompositePrimitive::THUD:
+-            return 50;
++            return mCachedThudDuration;
+         case CompositePrimitive::SPIN:
+             return 80;
+         case CompositePrimitive::QUICK_RISE:
+@@ -281,9 +308,9 @@ int32_t Vibrator::getPrimitiveDurationMs(CompositePrimitive primitive) const {
+         case CompositePrimitive::QUICK_FALL:
+             return 60;
+         case CompositePrimitive::LIGHT_TICK:
+-            return 15;
++            return mCachedTickDuration;
+         case CompositePrimitive::LOW_TICK:
+-            return 20;
++            return mCachedTickDuration + 5;
+         default:
+             return 0;
+     }
+@@ -294,13 +321,11 @@ bool Vibrator::uploadEffect(int32_t durationMs, float amplitude) {
+         return false;
+     }
+ 
+-    stopEffect();
+-
+     uint16_t magnitude = amplitudeToMagnitude(amplitude);
+ 
+     struct ff_effect effect = {};
+     effect.type = FF_RUMBLE;
+-    effect.id = -1;
++    effect.id = static_cast<int16_t>(mLastEffectId);
+     effect.u.rumble.strong_magnitude = magnitude;
+     effect.u.rumble.weak_magnitude = magnitude;
+     effect.replay.length =
+@@ -309,6 +334,7 @@ bool Vibrator::uploadEffect(int32_t durationMs, float amplitude) {
+ 
+     if (ioctl(mEventFd.get(), EVIOCSFF, &effect) < 0) {
+         PLOG(ERROR) << "failed to upload FF effect";
++        stopEffect();
+         return false;
+     }
+ 
+@@ -373,49 +399,102 @@ bool Vibrator::eraseEffect(int effectId) {
+     return true;
+ }
+ 
+-void Vibrator::dispatchVibrate(int32_t timeoutMs,
+-                               const std::shared_ptr<IVibratorCallback>& callback) {
+-    {
+-        std::lock_guard lock(mMutex);
+-        if (mIsVibrating) {
+-            return;
++static void notifyComplete(const std::shared_ptr<IVibratorCallback>& callback) {
++    if (callback && !callback->onComplete().isOk()) {
++        LOG(ERROR) << "failed to call onComplete";
++    }
++}
++
++/*
++ * Plays the steps, one after the other. The first one starts before this returns. A later call
++ * of play() or off() ends the sequence: its thread then finds another generation and must not
++ * touch the vibrator any more.
++ */
++bool Vibrator::play(std::vector<Step> steps, const std::shared_ptr<IVibratorCallback>& callback,
++                    bool on) {
++    // The kernel counts the length of an effect in 16 bits, so split the long ones.
++    for (size_t i = 0; i < steps.size(); i++) {
++        if (steps[i].durationMs > kStepMaxMs) {
++            Step rest = {steps[i].durationMs - kStepMaxMs, steps[i].amplitude};
++            steps[i].durationMs = kStepMaxMs;
++            steps.insert(steps.begin() + i + 1, rest);
+         }
+-        mVibrationCallback = std::shared_ptr<IVibratorCallback>(callback);
+-        mIsVibrating = true;
+     }
+ 
+-    std::thread([timeoutMs, callback, sharedThis = this->ref<Vibrator>()] {
+-        LOG(VERBOSE) << "dispatch thread waiting " << timeoutMs << "ms";
+-        usleep(timeoutMs * 1000);
+-
+-        if (sharedThis) {
+-            std::shared_ptr<IVibratorCallback> vibrationCallback, globalCallback;
+-            {
+-                std::lock_guard lock(sharedThis->mMutex);
+-                globalCallback = std::move(sharedThis->mGlobalVibrationCallback);
+-                sharedThis->mIsVibrating = false;
+-                sharedThis->mGlobalVibrationCallback = nullptr;
+-                if (sharedThis->mVibrationCallback == callback) {
+-                    vibrationCallback = std::move(sharedThis->mVibrationCallback);
+-                    sharedThis->mVibrationCallback = nullptr;
+-                } else {
+-                    vibrationCallback = nullptr;
+-                }
+-            }
+-            if (vibrationCallback) {
+-                LOG(VERBOSE) << "notifying callback onComplete";
+-                if (!vibrationCallback->onComplete().isOk()) {
+-                    LOG(ERROR) << "failed to call onComplete";
+-                }
+-            }
+-            if (globalCallback) {
+-                LOG(VERBOSE) << "notifying global callback onComplete";
+-                if (!globalCallback->onComplete().isOk()) {
+-                    LOG(ERROR) << "failed to call onComplete";
+-                }
+-            }
++    std::shared_ptr<IVibratorCallback> replaced;
++    uint64_t generation;
++    bool ok = true;
++    {
++        std::lock_guard lock(mMutex);
++        replaced = std::move(mVibrationCallback);
++        mVibrationCallback = callback;
++        mIsVibrating = true;
++        generation = ++mGeneration;
++        mStepEnd = std::chrono::steady_clock::now();
++        mPlayingOn = on;
++        stopEffect();
++        if (on && !steps.empty()) {
++            // Read under the same lock as the start, so that no setAmplitude() gets lost
++            steps[0].amplitude = mCurrentAmplitude;
+         }
++        if (!steps.empty()) {
++            ok = playStep(steps[0]);
++        }
++    }
++    mCondition.notify_all();
++
++    std::thread([this, replaced, steps = std::move(steps), generation, on,
++                 sharedThis = this->ref<Vibrator>()] {
++        notifyComplete(replaced);
++
++        std::shared_ptr<IVibratorCallback> vibrationCallback, globalCallback;
++        {
++            std::unique_lock lock(mMutex);
++            ::android::base::ScopedLockAssertion lockAssertion(mMutex);
++            if (mGeneration != generation) {
++                return;
++            }
++            for (size_t i = 0; i < steps.size(); i++) {
++                if (i > 0) {
++                    playStep({steps[i].durationMs, on ? mCurrentAmplitude : steps[i].amplitude});
++                }
++                while (mGeneration == generation &&
++                       mCondition.wait_until(lock, mStepEnd) != std::cv_status::timeout) {
++                }
++                if (mGeneration != generation) {
++                    return;
++                }
++            }
++            stopEffect();
++            mPlayingOn = false;
++            mIsVibrating = false;
++            vibrationCallback = std::move(mVibrationCallback);
++            globalCallback = std::move(mGlobalVibrationCallback);
++            mVibrationCallback = nullptr;
++            mGlobalVibrationCallback = nullptr;
++        }
++        notifyComplete(vibrationCallback);
++        notifyComplete(globalCallback);
+     }).detach();
++
++    return ok;
++}
++
++bool Vibrator::playStep(const Step& step) {
++    // Count from the end of the last step, so that late wakeups do not add up.
++    mStepEnd += std::chrono::milliseconds(step.durationMs);
++    if (step.amplitude <= 0.0f || step.durationMs <= 0) {
++        stopEffect();
++        return true;
++    }
++    return startEffect(step.durationMs, step.amplitude);
++}
++
++bool Vibrator::startEffect(int64_t durationMs, float amplitude) {
++    // The thread ends the step. The length is only a limit in case that it can not.
++    int64_t lengthMs = std::min<int64_t>(durationMs + kEffectMarginMs, UINT16_MAX);
++    // An update of a playing effect keeps the end of the old one, so always play it again.
++    return uploadEffect(static_cast<int32_t>(lengthMs), amplitude) && playEffect(mLastEffectId);
+ }
+ 
+ void Vibrator::setGlobalVibrationCallback(const std::shared_ptr<IVibratorCallback>& callback) {
+@@ -423,17 +502,16 @@ void Vibrator::setGlobalVibrationCallback(const std::shared_ptr<IVibratorCallbac
+     {
+         std::lock_guard lock(mMutex);
+         if (mIsVibrating) {
++            immediateCallback = std::move(mGlobalVibrationCallback);
+             mGlobalVibrationCallback = callback;
+         } else {
+             immediateCallback = callback;
+         }
+     }
+     if (immediateCallback) {
+-        std::thread([callback] {
++        std::thread([immediateCallback] {
+             LOG(VERBOSE) << "notifying global callback onComplete (immediate)";
+-            if (!callback->onComplete().isOk()) {
+-                LOG(ERROR) << "failed to call onComplete";
+-            }
++            notifyComplete(immediateCallback);
+         }).detach();
+     }
+ }
+@@ -476,26 +554,18 @@ ndk::ScopedAStatus Vibrator::off() {
+         callback = std::move(mVibrationCallback);
+         globalCallback = std::move(mGlobalVibrationCallback);
+         mIsVibrating = false;
++        mPlayingOn = false;
+         mVibrationCallback = nullptr;
+         mGlobalVibrationCallback = nullptr;
++        ++mGeneration;
++        stopEffect();
+     }
+-
+-    stopEffect();
++    mCondition.notify_all();
+ 
+     if (callback || globalCallback) {
+         std::thread([callback, globalCallback] {
+-            if (callback) {
+-                LOG(VERBOSE) << "notifying callback onComplete (off)";
+-                if (!callback->onComplete().isOk()) {
+-                    LOG(ERROR) << "failed to call onComplete";
+-                }
+-            }
+-            if (globalCallback) {
+-                LOG(VERBOSE) << "notifying global callback onComplete (off)";
+-                if (!globalCallback->onComplete().isOk()) {
+-                    LOG(ERROR) << "failed to call onComplete";
+-                }
+-            }
++            notifyComplete(callback);
++            notifyComplete(globalCallback);
+         }).detach();
+     }
+     return ndk::ScopedAStatus::ok();
+@@ -505,13 +575,11 @@ ndk::ScopedAStatus Vibrator::on(int32_t timeoutMs,
+                                 const std::shared_ptr<IVibratorCallback>& callback) {
+     LOG(VERBOSE) << "on for " << timeoutMs << "ms";
+ 
+-    if (!uploadEffect(timeoutMs, mCurrentAmplitude)) {
+-        LOG(VERBOSE) << "failed to upload on effect (no device?)";
+-    } else {
+-        playEffect(mLastEffectId);
++    if (timeoutMs < 0) {
++        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+     }
+ 
+-    dispatchVibrate(timeoutMs, callback);
++    play({{timeoutMs, 1.0f}}, callback, true /* on */);
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+@@ -531,66 +599,18 @@ ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength strength,
+     }
+ 
+     int32_t durationMs = getEffectDurationMs(effect);
+-    float amplitude = getAmplitudeForStrength(strength);
++    float amplitude = getAmplitudeForStrength(strength) * getEffectAmplitude(effect);
+ 
+-    {
+-        std::lock_guard lock(mMutex);
+-        if (mIsVibrating) {
+-            *_aidl_return = 0;
+-            return ndk::ScopedAStatus::ok();
+-        }
+-        mVibrationCallback = std::shared_ptr<IVibratorCallback>(callback);
+-        mIsVibrating = true;
++    if (effect == Effect::DOUBLE_CLICK) {
++        int32_t singleDuration = getEffectDurationMs(Effect::CLICK);
++        int32_t gapDuration = std::max(durationMs - 2 * singleDuration, 0);
++        durationMs = 2 * singleDuration + gapDuration;
++        play({{singleDuration, amplitude}, {gapDuration, 0.0f}, {singleDuration, amplitude}},
++             callback);
++    } else {
++        play({{durationMs, amplitude}}, callback);
+     }
+ 
+-    std::thread([=, sharedThis = this->ref<Vibrator>()] {
+-        if (effect == Effect::DOUBLE_CLICK) {
+-            int32_t singleDuration = durationMs / 3;
+-            int32_t gapDuration = durationMs - 2 * singleDuration;
+-
+-            uploadEffect(singleDuration, amplitude);
+-            playEffect(mLastEffectId);
+-            usleep(singleDuration * 1000);
+-            stopEffect();
+-            usleep(gapDuration * 1000);
+-            uploadEffect(singleDuration, amplitude);
+-            playEffect(mLastEffectId);
+-            usleep(singleDuration * 1000);
+-            stopEffect();
+-        } else {
+-            uploadEffect(durationMs, amplitude);
+-            playEffect(mLastEffectId);
+-            usleep(durationMs * 1000);
+-            stopEffect();
+-        }
+-
+-        if (sharedThis) {
+-            std::shared_ptr<IVibratorCallback> vibrationCallback, globalCallback;
+-            {
+-                std::lock_guard lock(sharedThis->mMutex);
+-                globalCallback = std::move(sharedThis->mGlobalVibrationCallback);
+-                sharedThis->mIsVibrating = false;
+-                sharedThis->mGlobalVibrationCallback = nullptr;
+-                if (sharedThis->mVibrationCallback == callback) {
+-                    vibrationCallback = std::move(sharedThis->mVibrationCallback);
+-                    sharedThis->mVibrationCallback = nullptr;
+-                }
+-            }
+-            if (vibrationCallback) {
+-                LOG(VERBOSE) << "perform callback onComplete";
+-                if (!vibrationCallback->onComplete().isOk()) {
+-                    LOG(ERROR) << "failed to call onComplete";
+-                }
+-            }
+-            if (globalCallback) {
+-                LOG(VERBOSE) << "perform global callback onComplete";
+-                if (!globalCallback->onComplete().isOk()) {
+-                    LOG(ERROR) << "failed to call onComplete";
+-                }
+-            }
+-        }
+-    }).detach();
+-
+     *_aidl_return = durationMs;
+     return ndk::ScopedAStatus::ok();
+ }
+@@ -613,11 +633,11 @@ ndk::ScopedAStatus Vibrator::performVendorEffect(
+         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+     }
+     float scale = effect.scale;
+-    if (scale < 0) {
++    if (!std::isfinite(scale) || scale < 0) {
+         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+     }
+     float vendorScale = effect.vendorScale;
+-    if (vendorScale < 0) {
++    if (!std::isfinite(vendorScale) || vendorScale < 0) {
+         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+     }
+ 
+@@ -637,9 +657,7 @@ ndk::ScopedAStatus Vibrator::performVendorEffect(
+         amplitude = 1.0f;
+     }
+ 
+-    uploadEffect(durationMs, amplitude);
+-    playEffect(mLastEffectId);
+-    dispatchVibrate(durationMs, callback);
++    play({{durationMs, amplitude}}, callback);
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+@@ -653,7 +671,7 @@ ndk::ScopedAStatus Vibrator::getSupportedEffects(std::vector<Effect>* _aidl_retu
+ 
+ ndk::ScopedAStatus Vibrator::setAmplitude(float amplitude) {
+     LOG(VERBOSE) << "setAmplitude " << amplitude;
+-    if (amplitude <= 0.0f || amplitude > 1.0f) {
++    if (!(amplitude > 0.0f && amplitude <= 1.0f)) {
+         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_ILLEGAL_ARGUMENT));
+     }
+ 
+@@ -671,7 +689,16 @@ ndk::ScopedAStatus Vibrator::setAmplitude(float amplitude) {
+         }
+     }
+ 
++    std::lock_guard lock(mMutex);
+     mCurrentAmplitude = amplitude;
++    // The framework calls on() first and then sets the strength, also in the middle of a waveform.
++    if (mPlayingOn && mLastEffectId >= 0) {
++        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
++                mStepEnd - std::chrono::steady_clock::now());
++        if (left.count() > 0) {
++            startEffect(left.count(), amplitude);
++        }
++    }
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+@@ -687,6 +714,7 @@ ndk::ScopedAStatus Vibrator::setExternalControl(bool enabled) {
+     }
+ 
+     if (!enabled) {
++        std::lock_guard lock(mMutex);
+         stopEffect();
+     }
+     mExternalControlEnabled = enabled;
+@@ -738,7 +766,7 @@ ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>& composi
+         if (e.delayMs > kComposeDelayMaxMs) {
+             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+         }
+-        if (e.scale < 0.0f || e.scale > 1.0f) {
++        if (!(e.scale >= 0.0f && e.scale <= 1.0f)) {
+             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+         }
+         if (std::find(supported.begin(), supported.end(), e.primitive) == supported.end()) {
+@@ -746,41 +774,62 @@ ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>& composi
+         }
+     }
+ 
+-    std::thread([=, sharedThis = this->ref<Vibrator>()] {
+-        LOG(VERBOSE) << "starting compose on thread";
+-
+-        for (const auto& e : composite) {
+-            if (e.delayMs > 0) {
+-                usleep(e.delayMs * 1000);
+-            }
+-
+-            if (e.primitive == CompositePrimitive::NOOP) {
+-                continue;
+-            }
+-
+-            int32_t durationMs = getPrimitiveDurationMs(e.primitive);
+-            float amplitude = e.scale > 0.0f ? e.scale * mCurrentAmplitude : 0.0f;
+-
+-            LOG(VERBOSE) << "compose primitive=" << static_cast<int>(e.primitive)
+-                         << " duration=" << durationMs << "ms scale=" << e.scale;
+-
+-            uploadEffect(durationMs, amplitude);
+-            playEffect(mLastEffectId);
+-            usleep(durationMs * 1000);
+-            stopEffect();
++    std::vector<Step> steps;
++    for (const auto& e : composite) {
++        if (e.delayMs > 0) {
++            steps.push_back({e.delayMs, 0.0f});
+         }
+-
+-        if (callback) {
+-            LOG(VERBOSE) << "notifying compose onComplete";
+-            if (!callback->onComplete().isOk()) {
+-                LOG(ERROR) << "failed to call onComplete";
+-            }
+-        }
+-    }).detach();
++        addPrimitive(e.primitive, e.scale, &steps);
++    }
++    play(std::move(steps), callback);
+ 
+     return ndk::ScopedAStatus::ok();
+ }
+ 
++/* The kernel can only play one strength at a time, so a ramp is a few short steps. */
++void Vibrator::addPrimitive(CompositePrimitive primitive, float scale,
++                            std::vector<Step>* steps) const {
++    int32_t durationMs = getPrimitiveDurationMs(primitive);
++    if (durationMs <= 0) {
++        return;
++    }
++
++    float from, to;
++    switch (primitive) {
++        case CompositePrimitive::QUICK_RISE:
++        case CompositePrimitive::SLOW_RISE:
++            from = 0.3f;
++            to = 1.0f;
++            break;
++        case CompositePrimitive::QUICK_FALL:
++            from = 1.0f;
++            to = 0.3f;
++            break;
++        case CompositePrimitive::SPIN:
++            from = 0.4f;
++            to = 0.8f;
++            break;
++        case CompositePrimitive::CLICK:
++            from = to = getEffectAmplitude(Effect::CLICK);
++            break;
++        case CompositePrimitive::LIGHT_TICK:
++        case CompositePrimitive::LOW_TICK:
++            from = to = getEffectAmplitude(Effect::TICK);
++            break;
++        default:
++            from = to = 1.0f;
++            break;
++    }
++
++    int32_t count = from == to ? 1 : std::max(durationMs / kRampStepMs, 2);
++    for (int32_t i = 0; i < count; i++) {
++        float amplitude = count == 1 ? from : from + (to - from) * i / (count - 1);
++        int32_t stepMs = durationMs * (i + 1) / count - durationMs * i / count;
++        // Scale 0 is the weakest that can be felt, not silence
++        steps->push_back({stepMs, std::max(amplitude * scale, kMinAmplitude)});
++    }
++}
++
+ ndk::ScopedAStatus Vibrator::getSupportedAlwaysOnEffects(std::vector<Effect>* _aidl_return) {
+     return getSupportedEffects(_aidl_return);
+ }
+diff --git a/interfaces/vibrator/mainline/include/vibrator-impl/Vibrator.h b/interfaces/vibrator/mainline/include/vibrator-impl/Vibrator.h
+index 42262cd..c9f70c2 100644
+--- a/interfaces/vibrator/mainline/include/vibrator-impl/Vibrator.h
++++ b/interfaces/vibrator/mainline/include/vibrator-impl/Vibrator.h
+@@ -11,6 +11,8 @@
+ #include <linux/input.h>
+ 
+ #include <atomic>
++#include <chrono>
++#include <condition_variable>
+ #include <cstdint>
+ #include <mutex>
+ #include <optional>
+@@ -73,7 +75,17 @@ class Vibrator : public BnVibrator {
+     void setGlobalVibrationCallback(const std::shared_ptr<IVibratorCallback>& callback);
+ 
+   private:
++    struct Step {
++        int32_t durationMs;
++        float amplitude;  // 0 for a pause
++    };
++
+     mutable std::mutex mMutex;
++    std::condition_variable mCondition;
++    // Goes up with every start and stop, so that an older sequence knows that it is over.
++    uint64_t mGeneration GUARDED_BY(mMutex) = 0;
++    bool mPlayingOn GUARDED_BY(mMutex) = false;
++    std::chrono::steady_clock::time_point mStepEnd GUARDED_BY(mMutex);
+     bool mIsVibrating GUARDED_BY(mMutex) = false;
+     int32_t mCapabilities GUARDED_BY(mMutex) = 0;
+     std::shared_ptr<IVibratorCallback> mVibrationCallback GUARDED_BY(mMutex) = nullptr;
+@@ -82,14 +94,17 @@ class Vibrator : public BnVibrator {
+     ::android::base::unique_fd mEventFd;
+     std::string mDevicePath;
+     std::string mDeviceName;
+-    int mLastEffectId = -1;
+-    float mCurrentAmplitude = 1.0f;
++    int mLastEffectId GUARDED_BY(mMutex) = -1;
++    float mCurrentAmplitude GUARDED_BY(mMutex) = 1.0f;
+     std::atomic<bool> mExternalControlEnabled{false};
+ 
+     uint8_t mFfBits[(FF_MAX + 7) / 8] = {};
+ 
+     float mCachedResonantFrequency = 0.0f;
+     float mCachedQFactor = 0.0f;
++    float mCachedClickAmplitude = 1.0f;
++    float mCachedTickAmplitude = 1.0f;
++    float mCachedStartAmplitude = 0.0f;
+     int32_t mCachedClickDuration = 0;
+     int32_t mCachedDoubleClickDuration = 0;
+     int32_t mCachedTickDuration = 0;
+@@ -102,14 +117,19 @@ class Vibrator : public BnVibrator {
+     bool findDevice();
+     bool queryCapabilities();
+     void loadProperties();
+-    bool uploadEffect(int32_t durationMs, float amplitude);
+-    bool playEffect(int effectId);
+-    bool stopEffect();
+-    bool eraseEffect(int effectId);
++    bool uploadEffect(int32_t durationMs, float amplitude) REQUIRES(mMutex);
++    bool playEffect(int effectId) REQUIRES(mMutex);
++    bool stopEffect() REQUIRES(mMutex);
++    bool eraseEffect(int effectId) REQUIRES(mMutex);
+ 
+-    void dispatchVibrate(int32_t timeoutMs, const std::shared_ptr<IVibratorCallback>& callback);
++    bool play(std::vector<Step> steps, const std::shared_ptr<IVibratorCallback>& callback,
++              bool on = false) EXCLUDES(mMutex);
++    bool playStep(const Step& step) REQUIRES(mMutex);
++    bool startEffect(int64_t durationMs, float amplitude) REQUIRES(mMutex);
++    void addPrimitive(CompositePrimitive primitive, float scale, std::vector<Step>* steps) const;
+ 
+     int32_t getEffectDurationMs(Effect effect) const;
++    float getEffectAmplitude(Effect effect) const;
+     int32_t getPrimitiveDurationMs(CompositePrimitive primitive) const;
+     float getAmplitudeForStrength(EffectStrength strength) const;
+     uint16_t amplitudeToMagnitude(float amplitude) const;

@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Wed, 30 Dec 2026 08:58:55 +0545
+Subject: [PATCH] sepolicy: let mediaserver read the minigbm properties
+
+It is refused while the camera app records a video. The other processes that use graphics buffers have the rule already.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sepolicy/vendor/minigbm/mediaserver.te | 1 +
+ 1 file changed, 1 insertion(+)
+ create mode 100644 sepolicy/vendor/minigbm/mediaserver.te
+
+diff --git a/sepolicy/vendor/minigbm/mediaserver.te b/sepolicy/vendor/minigbm/mediaserver.te
+new file mode 100644
+index 0000000..573b170
+--- /dev/null
++++ b/sepolicy/vendor/minigbm/mediaserver.te
+@@ -0,0 +1 @@
++get_prop(mediaserver, vendor_minigbm_prop)

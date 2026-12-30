@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Wed, 30 Dec 2026 03:28:27 +0545
+Subject: [PATCH] libselinux: make the match data counter atomic
+
+regex_match() reads it without the lock that the writers hold. ueventd looks up
+labels in several threads now.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I71f50869dd08cd1e3f1daf92a3cd2d08fb07e954
+---
+ libselinux/src/regex.c | 25 ++++++++++++++++---------
+ 1 file changed, 16 insertions(+), 9 deletions(-)
+
+diff --git a/libselinux/src/regex.c b/libselinux/src/regex.c
+index 6a14137a..cb48b019 100644
+--- a/libselinux/src/regex.c
++++ b/libselinux/src/regex.c
+@@ -192,7 +192,8 @@ static void __attribute__((destructor)) match_data_thread_free(void *key)
+ 	void *value;
+ 	pcre2_match_data *match_data;
+ 
+-	if (match_data_key_initialized <= 0 || !match_data_initialized)
++	if (!match_data_initialized ||
++	    __atomic_load_n(&match_data_key_initialized, __ATOMIC_ACQUIRE) <= 0)
+ 		return;
+ 
+ 	value = __selinux_getspecific(match_data_key);
+@@ -201,9 +202,11 @@ static void __attribute__((destructor)) match_data_thread_free(void *key)
+ 	pcre2_match_data_free(match_data);
+ 
+ 	__pthread_mutex_lock(&key_mutex);
+-	if (--match_data_key_initialized == 1) {
++	if (__atomic_sub_fetch(&match_data_key_initialized, 1,
++			       __ATOMIC_ACQ_REL) == 1) {
+ 		__selinux_key_delete(match_data_key);
+-		match_data_key_initialized = -1;
++		__atomic_store_n(&match_data_key_initialized, -1,
++				 __ATOMIC_RELEASE);
+ 	}
+ 	__pthread_mutex_unlock(&key_mutex);
+ }
+@@ -223,7 +226,7 @@ int regex_match(struct regex_data *regex, char const *subject, int partial)
+ 	bool slow;
+ 	pcre2_match_data *match_data = NULL;
+ 
+-	if (match_data_key_initialized > 0) {
++	if (__atomic_load_n(&match_data_key_initialized, __ATOMIC_ACQUIRE) > 0) {
+ 		if (match_data_initialized == 0) {
+ 			match_data = pcre2_match_data_create(1, NULL);
+ 			if (match_data) {
+@@ -231,14 +234,15 @@ int regex_match(struct regex_data *regex, char const *subject, int partial)
+ 				__selinux_setspecific(match_data_key,
+ 							match_data);
+ 				__pthread_mutex_lock(&key_mutex);
+-				match_data_key_initialized++;
++				__atomic_add_fetch(&match_data_key_initialized,
++						   1, __ATOMIC_ACQ_REL);
+ 				__pthread_mutex_unlock(&key_mutex);
+ 			}
+ 		} else
+ 			match_data = __selinux_getspecific(match_data_key);
+ 	}
+ 
+-	slow = (match_data_key_initialized <= 0 || match_data == NULL);
++	slow = (match_data == NULL);
+ 	if (slow) {
+ 		match_data = pcre2_match_data_create_from_pattern(regex->regex,
+ 									NULL);
+@@ -297,9 +301,12 @@ struct regex_data *regex_data_create(void)
+ 
+ 	__pthread_mutex_lock(&key_mutex);
+ 	if (match_data_key_initialized < 0) {
+-		match_data_key_initialized = !__selinux_key_create(
+-							&match_data_key,
+-							match_data_thread_free);
++		int created = !__selinux_key_create(&match_data_key,
++						    match_data_thread_free);
++
++		/* Pairs with the load in regex_match() */
++		__atomic_store_n(&match_data_key_initialized, created,
++				 __ATOMIC_RELEASE);
+ 	}
+ 	__pthread_mutex_unlock(&key_mutex);
+ 

@@ -1,0 +1,851 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Wed, 30 Dec 2026 03:28:42 +0545
+Subject: [PATCH] Support the HEVC encoder of MSM8953
+
+Offer c2.v4l2.hevc.encoder, send its parameter sets as codec config, and
+convert input frames for the stride and the alignment that Venus needs.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+Change-Id: I7a8dcc1b087dde1d15e64353597c526467e89b3a
+---
+ common/EncodeHelpers.cpp                      |  63 +++++++
+ common/FormatConverter.cpp                    | 178 ++++++++++++++++--
+ .../v4l2_codec2/common/EncodeHelpers.h        |   8 +
+ .../v4l2_codec2/common/FormatConverter.h      |  44 ++++-
+ .../v4l2_codec2/common/HEVCNalParser.h        |   3 +
+ components/EncodeComponent.cpp                |   5 +-
+ components/EncodeInterface.cpp                |  83 +++++++-
+ .../v4l2_codec2/components/EncodeInterface.h  |   4 +
+ tests/c2_comp_intf/C2VEACompIntf_test.cpp     |   2 +-
+ v4l2/V4L2ComponentCommon.cpp                  |   7 +-
+ v4l2/V4L2ComponentStore.cpp                   |   3 +
+ v4l2/V4L2EncodeComponent.cpp                  |  13 +-
+ v4l2/V4L2Encoder.cpp                          |  66 ++++++-
+ .../v4l2_codec2/v4l2/V4L2ComponentCommon.h    |   1 +
+ v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h   |  11 +-
+ 15 files changed, 450 insertions(+), 41 deletions(-)
+
+diff --git a/common/EncodeHelpers.cpp b/common/EncodeHelpers.cpp
+index c1a9425..cd4ae2a 100644
+--- a/common/EncodeHelpers.cpp
++++ b/common/EncodeHelpers.cpp
+@@ -15,6 +15,7 @@
+ #include <utils/Log.h>
+ 
+ #include <v4l2_codec2/common/H264NalParser.h>
++#include <v4l2_codec2/common/HEVCNalParser.h>
+ 
+ namespace android {
+ 
+@@ -78,6 +79,24 @@ uint8_t c2LevelToV4L2Level(C2Config::level_t level) {
+         return V4L2_MPEG_VIDEO_H264_LEVEL_5_0;
+     case C2Config::LEVEL_AVC_5_1:
+         return V4L2_MPEG_VIDEO_H264_LEVEL_5_1;
++    case C2Config::LEVEL_HEVC_MAIN_1:
++        return V4L2_MPEG_VIDEO_HEVC_LEVEL_1;
++    case C2Config::LEVEL_HEVC_MAIN_2:
++        return V4L2_MPEG_VIDEO_HEVC_LEVEL_2;
++    case C2Config::LEVEL_HEVC_MAIN_2_1:
++        return V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1;
++    case C2Config::LEVEL_HEVC_MAIN_3:
++        return V4L2_MPEG_VIDEO_HEVC_LEVEL_3;
++    case C2Config::LEVEL_HEVC_MAIN_3_1:
++        return V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1;
++    case C2Config::LEVEL_HEVC_MAIN_4:
++        return V4L2_MPEG_VIDEO_HEVC_LEVEL_4;
++    case C2Config::LEVEL_HEVC_MAIN_4_1:
++        return V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1;
++    case C2Config::LEVEL_HEVC_MAIN_5:
++        return V4L2_MPEG_VIDEO_HEVC_LEVEL_5;
++    case C2Config::LEVEL_HEVC_MAIN_5_1:
++        return V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1;
+     default:
+         ALOGE("Unrecognizable C2 level (value = 0x%x)...", level);
+         return 0;
+@@ -151,6 +170,50 @@ bool extractCSDInfo(std::unique_ptr<C2StreamInitDataInfo::output>* const csd, co
+            copyNALUPrependingStartCode(pps.data(), pps.size(), &csdBuffer, &configDataLength);
+ }
+ 
++bool extractHEVCParameterSets(const uint8_t* data, size_t length, std::vector<uint8_t>* params) {
++    std::vector<uint8_t> vps, sps, pps;
++    HEVCNalParser parser(data, length);
++    while ((vps.empty() || sps.empty() || pps.empty()) && parser.locateNextNal()) {
++        if (parser.length() == 0) continue;
++
++        std::vector<uint8_t>* nal;
++        switch (parser.type()) {
++        case HEVCNalParser::kVPSType:
++            nal = &vps;
++            break;
++        case HEVCNalParser::kSPSType:
++            nal = &sps;
++            break;
++        case HEVCNalParser::kPPSType:
++            nal = &pps;
++            break;
++        default:
++            continue;
++        }
++        // The start code is the same as for H.264.
++        nal->assign(kH264StartCode, kH264StartCode + kH264StartCodeSize);
++        nal->insert(nal->end(), parser.data(), parser.data() + parser.length());
++    }
++    if (vps.empty() || sps.empty() || pps.empty()) return false;
++
++    *params = std::move(vps);
++    params->insert(params->end(), sps.begin(), sps.end());
++    params->insert(params->end(), pps.begin(), pps.end());
++    return true;
++}
++
++bool extractHEVCCSDInfo(std::unique_ptr<C2StreamInitDataInfo::output>* const csd,
++                        const uint8_t* data, size_t length) {
++    csd->reset();
++
++    std::vector<uint8_t> params;
++    if (!extractHEVCParameterSets(data, length, &params)) return false;
++
++    *csd = C2StreamInitDataInfo::output::AllocUnique(params.size(), 0u);
++    memcpy((*csd)->m.value, params.data(), params.size());
++    return true;
++}
++
+ size_t prependSPSPPSToIDR(const uint8_t* src, size_t srcSize, uint8_t* dst, size_t dstSize,
+                           std::vector<uint8_t>* sps, std::vector<uint8_t>* pps) {
+     bool foundStreamParams = false;
+diff --git a/common/FormatConverter.cpp b/common/FormatConverter.cpp
+index 8a9787b..6a1f597 100644
+--- a/common/FormatConverter.cpp
++++ b/common/FormatConverter.cpp
+@@ -9,7 +9,13 @@
+ #include <v4l2_codec2/common/FormatConverter.h>
+ 
+ #include <inttypes.h>
++#include <pthread.h>
++#include <string.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
++#include <algorithm>
+ #include <memory>
+ #include <string>
+ 
+@@ -52,8 +58,162 @@ void copyPlaneByPixel(const uint8_t* src, int srcStride, int srcColInc, uint8_t*
+     }
+ }
+ 
++// One 1080p frame has to be converted in less than 16 ms for 60 fps.
++constexpr size_t kConversionStripes = 4;
++
++// BT.709 limited range, scaled by 256. The framework labels the frames of an input surface as
++// BT.709, while libyuv only converts from RGB with the BT.601 coefficients.
++constexpr int kYR = 47, kYG = 157, kYB = 16;
++constexpr int kUR = 26, kUG = 86, kUB = 112;
++constexpr int kVR = 112, kVG = 102, kVB = 10;
++constexpr int kYOffset = 0x1080;   // 16.5
++constexpr int kUVOffset = 0x8080;  // 128.5
++
++// Convert two rows of ABGR (R is the first byte) to two rows of Y and one row of interleaved UV.
++void convertABGRRowsToNV12(const uint8_t* src0, const uint8_t* src1, uint8_t* dstY0,
++                           uint8_t* dstY1, uint8_t* dstUV, int width) {
++    int x = 0;
++#if defined(__aarch64__)
++    const auto rowToY = [](const uint8x16x4_t& p) {
++        const uint8x16_t r = vdupq_n_u8(kYR), g = vdupq_n_u8(kYG), b = vdupq_n_u8(kYB);
++        const uint16x8_t offset = vdupq_n_u16(kYOffset);
++        uint16x8_t lo = vmull_u8(vget_low_u8(p.val[0]), vget_low_u8(r));
++        uint16x8_t hi = vmull_high_u8(p.val[0], r);
++        lo = vmlal_u8(lo, vget_low_u8(p.val[1]), vget_low_u8(g));
++        hi = vmlal_high_u8(hi, p.val[1], g);
++        lo = vmlal_u8(lo, vget_low_u8(p.val[2]), vget_low_u8(b));
++        hi = vmlal_high_u8(hi, p.val[2], b);
++        return vaddhn_high_u16(vaddhn_u16(lo, offset), hi, offset);
++    };
++    const uint16x8_t offsetUV = vdupq_n_u16(kUVOffset);
++    for (; x + 16 <= width; x += 16) {
++        const uint8x16x4_t p0 = vld4q_u8(src0 + x * 4);
++        const uint8x16x4_t p1 = vld4q_u8(src1 + x * 4);
++        vst1q_u8(dstY0 + x, rowToY(p0));
++        vst1q_u8(dstY1 + x, rowToY(p1));
++
++        // The average of 2x2 pixels.
++        const uint16x8_t r = vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(p0.val[0]), p1.val[0]), 2);
++        const uint16x8_t g = vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(p0.val[1]), p1.val[1]), 2);
++        const uint16x8_t b = vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(p0.val[2]), p1.val[2]), 2);
++        // Intermediate results may wrap, the final ones are in range.
++        uint16x8_t u = vmlaq_n_u16(offsetUV, b, kUB);
++        u = vmlsq_n_u16(vmlsq_n_u16(u, g, kUG), r, kUR);
++        uint16x8_t v = vmlaq_n_u16(offsetUV, r, kVR);
++        v = vmlsq_n_u16(vmlsq_n_u16(v, g, kVG), b, kVB);
++        const uint8x8x2_t uv = {{vshrn_n_u16(u, 8), vshrn_n_u16(v, 8)}};
++        vst2_u8(dstUV + x, uv);
++    }
++#endif
++    const auto toY = [](const uint8_t* p) {
++        return static_cast<uint8_t>((kYR * p[0] + kYG * p[1] + kYB * p[2] + kYOffset) >> 8);
++    };
++    for (; x < width; x += 2) {
++        // Repeat the last column if the width is odd.
++        const int next = std::min(x + 1, width - 1);
++        const uint8_t* p[] = {src0 + x * 4, src0 + next * 4, src1 + x * 4, src1 + next * 4};
++        dstY0[x] = toY(p[0]);
++        dstY1[x] = toY(p[2]);
++        if (next != x) {
++            dstY0[next] = toY(p[1]);
++            dstY1[next] = toY(p[3]);
++        }
++        const int r = (p[0][0] + p[1][0] + p[2][0] + p[3][0] + 2) >> 2;
++        const int g = (p[0][1] + p[1][1] + p[2][1] + p[3][1] + 2) >> 2;
++        const int b = (p[0][2] + p[1][2] + p[2][2] + p[3][2] + 2) >> 2;
++        dstUV[x] = static_cast<uint8_t>((kUB * b - kUG * g - kUR * r + kUVOffset) >> 8);
++        dstUV[x + 1] = static_cast<uint8_t>((kVR * r - kVG * g - kVB * b + kUVOffset) >> 8);
++    }
++}
++
++// Convert an ABGR frame to NV12, in one horizontal stripe per worker.
++void convertABGRToNV12(const uint8_t* src, int srcStride, uint8_t* dstY, int dstStrideY,
++                       uint8_t* dstUV, int dstStrideUV, const ui::Size& size,
++                       StripeWorkers* workers) {
++    const int stripes = static_cast<int>(workers->stripes());
++    // Each stripe starts at an even row, as two rows share their chroma samples.
++    const int stripeRows = ((size.height + stripes - 1) / stripes + 1) & ~1;
++
++    workers->run([&](size_t stripe) {
++        const int begin = std::min(static_cast<int>(stripe) * stripeRows, size.height);
++        const int end = std::min(begin + stripeRows, size.height);
++        for (int y = begin; y < end; y += 2) {
++            // Repeat the last row if the height is odd.
++            const int next = std::min(y + 1, end - 1);
++            convertABGRRowsToNV12(src + static_cast<ptrdiff_t>(y) * srcStride,
++                                  src + static_cast<ptrdiff_t>(next) * srcStride,
++                                  dstY + static_cast<ptrdiff_t>(y) * dstStrideY,
++                                  dstY + static_cast<ptrdiff_t>(next) * dstStrideY,
++                                  dstUV + static_cast<ptrdiff_t>(y / 2) * dstStrideUV, size.width);
++        }
++    });
++}
++
+ }  // namespace
+ 
++StripeWorkers::StripeWorkers(size_t stripes) {
++    // loop() uses the addresses of the entries.
++    mThreads.reserve(stripes - 1);
++    for (size_t i = 1; i < stripes; ++i) {
++        mThreads.push_back({.workers = this, .stripe = i});
++        const int ret = pthread_create(&mThreads.back().handle, nullptr, &threadMain,
++                                       &mThreads.back());
++        if (ret != 0) {
++            // Convert with the threads that did start; the calling thread always takes part.
++            ALOGW("Failed to start a conversion thread: %s", strerror(ret));
++            mThreads.pop_back();
++            break;
++        }
++    }
++}
++
++StripeWorkers::~StripeWorkers() {
++    {
++        std::lock_guard<std::mutex> lock(mLock);
++        mExit = true;
++    }
++    mStart.notify_all();
++    for (const Thread& thread : mThreads) pthread_join(thread.handle, nullptr);
++}
++
++void StripeWorkers::run(const std::function<void(size_t)>& job) {
++    {
++        std::lock_guard<std::mutex> lock(mLock);
++        mJob = &job;
++        mPending = mThreads.size();
++        ++mGeneration;
++    }
++    mStart.notify_all();
++    job(0);
++
++    std::unique_lock<std::mutex> lock(mLock);
++    mDone.wait(lock, [this] { return mPending == 0; });
++    mJob = nullptr;
++}
++
++// static
++void* StripeWorkers::threadMain(void* arg) {
++    const Thread* thread = static_cast<const Thread*>(arg);
++    thread->workers->loop(thread->stripe);
++    return nullptr;
++}
++
++void StripeWorkers::loop(size_t stripe) {
++    pthread_setname_np(pthread_self(), "FormatConverter");
++    uint64_t generation = 0;
++    std::unique_lock<std::mutex> lock(mLock);
++    while (true) {
++        mStart.wait(lock, [&] { return mExit || mGeneration != generation; });
++        if (mExit) return;
++        generation = mGeneration;
++        const std::function<void(size_t)>* job = mJob;
++        lock.unlock();
++        (*job)(stripe);
++        lock.lock();
++        if (--mPending == 0) mDone.notify_one();
++    }
++}
++
+ ImplDefinedToRGBXMap::ImplDefinedToRGBXMap(sp<GraphicBuffer> buf, uint8_t* addr, int rowInc)
+       : mBuffer(std::move(buf)), mAddr(addr), mRowInc(rowInc) {}
+ 
+@@ -121,11 +281,6 @@ c2_status_t FormatConverter::initialize(VideoPixelFormat outFormat, const ui::Si
+     mVisibleSize = visibleSize;
+     mCodedSize = codedSize;
+ 
+-    mTempPlaneU =
+-            std::unique_ptr<uint8_t[]>(new uint8_t[mVisibleSize.width * mVisibleSize.height / 4]);
+-    mTempPlaneV =
+-            std::unique_ptr<uint8_t[]>(new uint8_t[mVisibleSize.width * mVisibleSize.height / 4]);
+-
+     // Allocate graphic blocks for format conversion.
+     uint32_t requested_buffer_count = std::max(1u, inputCount);
+     c2_status_t status = allocateBuffers(requested_buffer_count);
+@@ -297,16 +452,9 @@ c2_status_t FormatConverter::convertBlock(uint64_t frameIndex,
+                                dstStrideV, mVisibleSize.width, mVisibleSize.height);
+             break;
+         case convertMap(VideoPixelFormat::ABGR, VideoPixelFormat::NV12): {
+-            // There is no libyuv function to convert ABGR to NV12. Therefore, we first convert to
+-            // I420 on dst-Y plane and temporary U/V plane. Then we copy U and V pixels from
+-            // temporary planes to dst-UV interleavedly.
+-            const int tempStride = mVisibleSize.width / 2;
+-            libyuv::ABGRToI420(srcRGB, srcStrideRGB, dstY, dstStrideY, mTempPlaneU.get(),
+-                               tempStride, mTempPlaneV.get(), tempStride, mVisibleSize.width,
+-                               mVisibleSize.height);
+-            libyuv::MergeUVPlane(mTempPlaneU.get(), tempStride, mTempPlaneV.get(), tempStride,
+-                                 dstUV, dstStrideUV, mVisibleSize.width / 2,
+-                                 mVisibleSize.height / 2);
++            if (!mWorkers) mWorkers = std::make_unique<StripeWorkers>(kConversionStripes);
++            convertABGRToNV12(srcRGB, srcStrideRGB, dstY, dstStrideY, dstUV, dstStrideUV,
++                              mVisibleSize, mWorkers.get());
+             break;
+         }
+         default:
+diff --git a/common/include/v4l2_codec2/common/EncodeHelpers.h b/common/include/v4l2_codec2/common/EncodeHelpers.h
+index 832ac91..1ad133b 100644
+--- a/common/include/v4l2_codec2/common/EncodeHelpers.h
++++ b/common/include/v4l2_codec2/common/EncodeHelpers.h
+@@ -54,6 +54,14 @@ bool extractSPSPPS(const uint8_t* data, size_t length, std::vector<uint8_t>* sps
+ bool extractCSDInfo(std::unique_ptr<C2StreamInitDataInfo::output>* const csd, const uint8_t* data,
+                     size_t length);
+ 
++// Copy the VPS, SPS and PPS NAL units of the specified HEVC |data| stream to |params|, each with a
++// start code. |params| is only changed if all three were found. Returns whether they were found.
++bool extractHEVCParameterSets(const uint8_t* data, size_t length, std::vector<uint8_t>* params);
++
++// The HEVC version of extractCSDInfo().
++bool extractHEVCCSDInfo(std::unique_ptr<C2StreamInitDataInfo::output>* const csd,
++                        const uint8_t* data, size_t length);
++
+ // Prepend the specified |sps| and |pps| NAL units (without start codes) to the H.264 |data| stream.
+ // The result is copied into |dst|. The provided |sps| and |pps| data will be updated if an SPS or
+ // PPS NAL unit is encountered. Returns the size of the new data, will be 0 if an error occurred.
+diff --git a/common/include/v4l2_codec2/common/FormatConverter.h b/common/include/v4l2_codec2/common/FormatConverter.h
+index b4aacca..e22033b 100644
+--- a/common/include/v4l2_codec2/common/FormatConverter.h
++++ b/common/include/v4l2_codec2/common/FormatConverter.h
+@@ -5,7 +5,13 @@
+ #ifndef ANDROID_V4L2_CODEC2_COMMON_FORMAT_CONVERTER_H
+ #define ANDROID_V4L2_CODEC2_COMMON_FORMAT_CONVERTER_H
+ 
++#include <pthread.h>
++
++#include <condition_variable>
++#include <functional>
+ #include <limits>
++#include <memory>
++#include <mutex>
+ #include <queue>
+ #include <vector>
+ 
+@@ -42,6 +48,38 @@ private:
+     const int mRowInc;
+ };
+ 
++// Runs a function for each stripe of a frame, on a few threads and the calling one.
++class StripeWorkers {
++public:
++    explicit StripeWorkers(size_t stripes);
++    ~StripeWorkers();
++    StripeWorkers(const StripeWorkers&) = delete;
++    StripeWorkers& operator=(const StripeWorkers&) = delete;
++
++    size_t stripes() const { return mThreads.size() + 1; }
++    // Calls |job| with each stripe number and returns when all are done.
++    void run(const std::function<void(size_t)>& job);
++
++private:
++    struct Thread {
++        StripeWorkers* workers;
++        size_t stripe;
++        pthread_t handle;
++    };
++
++    static void* threadMain(void* arg);
++    void loop(size_t stripe);
++
++    std::mutex mLock;
++    std::condition_variable mStart;
++    std::condition_variable mDone;
++    const std::function<void(size_t)>* mJob = nullptr;
++    uint64_t mGeneration = 0;
++    size_t mPending = 0;
++    bool mExit = false;
++    std::vector<Thread> mThreads;
++};
++
+ class FormatConverter {
+ public:
+     ~FormatConverter() = default;
+@@ -101,10 +139,8 @@ private:
+     // The queue of recording the raw pointers of available graphic blocks. The consumed block will
+     // be popped on convertBlock(), and returned block will be pushed on returnBlock().
+     std::queue<BlockEntry*> mAvailableQueue;
+-    // The temporary U/V plane memory allocation for ABGR to NV12 conversion. They should be
+-    // allocated on initialize().
+-    std::unique_ptr<uint8_t[]> mTempPlaneU;
+-    std::unique_ptr<uint8_t[]> mTempPlaneV;
++    // Converts parts of an RGB frame in parallel.
++    std::unique_ptr<StripeWorkers> mWorkers;
+ 
+     // The output pixel format.
+     VideoPixelFormat mOutFormat = VideoPixelFormat::UNKNOWN;
+diff --git a/common/include/v4l2_codec2/common/HEVCNalParser.h b/common/include/v4l2_codec2/common/HEVCNalParser.h
+index 2ddfc1e..4c25314 100644
+--- a/common/include/v4l2_codec2/common/HEVCNalParser.h
++++ b/common/include/v4l2_codec2/common/HEVCNalParser.h
+@@ -17,6 +17,9 @@ public:
+     // Type of a SPS NAL unit.
+     static constexpr uint8_t kIDRType = 19;  //IDR_W_RADL
+     static constexpr uint8_t kSPSType = 33;
++    // Types of the other parameter set NAL units.
++    static constexpr uint8_t kVPSType = 32;
++    static constexpr uint8_t kPPSType = 34;
+ 
+     HEVCNalParser(const uint8_t* data, size_t length);
+     ~HEVCNalParser() = default;
+diff --git a/components/EncodeComponent.cpp b/components/EncodeComponent.cpp
+index 65de283..f5596b4 100644
+--- a/components/EncodeComponent.cpp
++++ b/components/EncodeComponent.cpp
+@@ -883,7 +883,10 @@ void EncodeComponent::onOutputBufferDone(size_t dataSize, int64_t timestamp, boo
+         ALOGV("No CSD submitted yet, extracting CSD");
+         std::unique_ptr<C2StreamInitDataInfo::output> csd;
+         C2ReadView view = constBlock.map().get();
+-        if (!extractCSDInfo(&csd, view.data(), view.capacity())) {
++        const bool isHEVC =
++                isValidProfileForCodec(VideoCodec::HEVC, mInterface->getOutputProfile());
++        if (!(isHEVC ? extractHEVCCSDInfo(&csd, view.data(), view.capacity())
++                     : extractCSDInfo(&csd, view.data(), view.capacity()))) {
+             ALOGE("Failed to extract CSD");
+             reportError(C2_CORRUPTED);
+             return;
+diff --git a/components/EncodeInterface.cpp b/components/EncodeInterface.cpp
+index 12152e6..9bba255 100644
+--- a/components/EncodeInterface.cpp
++++ b/components/EncodeInterface.cpp
+@@ -30,7 +30,8 @@ namespace {
+ constexpr C2BlockPool::local_id_t kDefaultOutputBlockPool = C2BlockPool::BASIC_LINEAR;
+ // Default input and output allocators.
+ constexpr C2Allocator::id_t kDefaultInputAllocator = C2PlatformAllocatorStore::GRALLOC;
+-constexpr C2Allocator::id_t kDefaultOutputAllocator = C2PlatformAllocatorStore::BLOB;
++// The framework only creates a buffer pool for an allocator that the pool mask enables.
++constexpr C2Allocator::id_t kDefaultOutputAllocator = C2AllocatorStore::DEFAULT_LINEAR;
+ 
+ // The default output framerate in frames per second.
+ // TODO: increase to 60 fps in the future.
+@@ -157,6 +158,57 @@ C2R EncodeInterface::VP9ProfileLevelSetter(bool /*mayBlock*/,
+     return C2R::Ok();
+ }
+ 
++// static
++C2R EncodeInterface::HEVCProfileLevelSetter(
++        bool /*mayBlock*/, C2P<C2StreamProfileLevelInfo::output>& info,
++        const C2P<C2StreamPictureSizeInfo::input>& videoSize,
++        const C2P<C2StreamFrameRateInfo::output>& frameRate,
++        const C2P<C2StreamBitrateInfo::output>& bitrate) {
++    // Limits of the main tier, from tables A.8 and A.9 of the specification.
++    struct LevelLimits {
++        C2Config::level_t level;
++        uint64_t maxLumaPS;  // samples per picture
++        uint64_t maxLumaSR;  // samples per second
++        uint32_t maxBR;      // bits per second
++    };
++    static constexpr LevelLimits kLimits[] = {
++            {C2Config::LEVEL_HEVC_MAIN_1, 36864, 552960, 128000},
++            {C2Config::LEVEL_HEVC_MAIN_2, 122880, 3686400, 1500000},
++            {C2Config::LEVEL_HEVC_MAIN_2_1, 245760, 7372800, 3000000},
++            {C2Config::LEVEL_HEVC_MAIN_3, 552960, 16588800, 6000000},
++            {C2Config::LEVEL_HEVC_MAIN_3_1, 983040, 33177600, 10000000},
++            {C2Config::LEVEL_HEVC_MAIN_4, 2228224, 66846720, 12000000},
++            {C2Config::LEVEL_HEVC_MAIN_4_1, 2228224, 133693440, 20000000},
++            {C2Config::LEVEL_HEVC_MAIN_5, 8912896, 267386880, 25000000},
++            {C2Config::LEVEL_HEVC_MAIN_5_1, 8912896, 534773760, 40000000},
++    };
++
++    if (info.v.profile != C2Config::PROFILE_HEVC_MAIN) {
++        info.set().profile = C2Config::PROFILE_HEVC_MAIN;
++    }
++
++    const uint64_t lumaPS = static_cast<uint64_t>(videoSize.v.width) * videoSize.v.height;
++    const double lumaSR = static_cast<double>(lumaPS) * frameRate.v.value;
++    const bool validLevel = info.F(info.v.level).supportsAtAll(info.v.level);
++
++    // Use the lowest level that covers both the configuration and the requested level.
++    for (const LevelLimits& limit : kLimits) {
++        if (validLevel && limit.level < info.v.level) continue;
++        // A side may be up to sqrt(8 * maxLumaPS) long.
++        const uint64_t maxSide = std::max(videoSize.v.width, videoSize.v.height);
++        if (maxSide * maxSide > 8 * limit.maxLumaPS) continue;
++        if (lumaPS <= limit.maxLumaPS && lumaSR <= limit.maxLumaSR &&
++            bitrate.v.value <= limit.maxBR) {
++            info.set().level = limit.level;
++            return C2R::Ok();
++        }
++    }
++
++    ALOGW("No HEVC level covers the current configuration, using the highest one");
++    info.set().level = C2Config::LEVEL_HEVC_MAIN_5_1;
++    return C2R::Ok();
++}
++
+ // static
+ C2R EncodeInterface::SizeSetter(bool mayBlock, C2P<C2StreamPictureSizeInfo::input>& videoSize) {
+     (void)mayBlock;
+@@ -199,6 +251,11 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
+         if (!isValidProfileForCodec(caps.codec, supportedProfile.profile)) {
+             continue;  // Ignore unrecognizable or unsupported profiles.
+         }
++        // The input is always 8 bits per sample.
++        if (caps.codec == VideoCodec::HEVC &&
++            supportedProfile.profile != C2Config::PROFILE_HEVC_MAIN) {
++            continue;
++        }
+         ALOGV("Queried c2_profile = 0x%x : max_size = %d x %d", supportedProfile.profile,
+               supportedProfile.max_resolution.width, supportedProfile.max_resolution.height);
+         profiles.push_back(static_cast<unsigned int>(supportedProfile.profile));
+@@ -236,9 +293,12 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
+                          .withSetter(Setter<decltype(*mFrameRate)>::StrictValueWithNoDeps)
+                          .build());
+ 
++    // For HEVC, what the Venus driver accepts and the highest level here allows.
++    const uint32_t minBitrate = caps.codec == VideoCodec::HEVC ? 32000 : 0;
++    const uint32_t maxBitrate = caps.codec == VideoCodec::HEVC ? 40000000 : kMaxBitrate;
+     addParameter(DefineParam(mBitrate, C2_PARAMKEY_BITRATE)
+                          .withDefault(new C2StreamBitrateInfo::output(0u, kDefaultBitrate))
+-                         .withFields({C2F(mBitrate, value).inRange(0, kMaxBitrate)})
++                         .withFields({C2F(mBitrate, value).inRange(minBitrate, maxBitrate)})
+                          .withSetter(Setter<decltype(*mBitrate)>::StrictValueWithNoDeps)
+                          .build());
+ 
+@@ -303,6 +363,25 @@ void EncodeInterface::Initialize(const C2String& name, const SupportedCapabiliti
+                                                  C2Config::LEVEL_VP9_6_2})})
+                         .withSetter(VP9ProfileLevelSetter, mInputVisibleSize, mFrameRate, mBitrate)
+                         .build());
++    } else if (caps.codec == VideoCodec::HEVC) {
++        outputMime = MEDIA_MIMETYPE_VIDEO_HEVC;
++        addParameter(
++                DefineParam(mProfileLevel, C2_PARAMKEY_PROFILE_LEVEL)
++                        .withDefault(new C2StreamProfileLevelInfo::output(
++                                0u, C2Config::PROFILE_HEVC_MAIN, C2Config::LEVEL_HEVC_MAIN_1))
++                        .withFields({C2F(mProfileLevel, profile).oneOf(profiles),
++                                     C2F(mProfileLevel, level)
++                                             .oneOf({C2Config::LEVEL_HEVC_MAIN_1,
++                                                     C2Config::LEVEL_HEVC_MAIN_2,
++                                                     C2Config::LEVEL_HEVC_MAIN_2_1,
++                                                     C2Config::LEVEL_HEVC_MAIN_3,
++                                                     C2Config::LEVEL_HEVC_MAIN_3_1,
++                                                     C2Config::LEVEL_HEVC_MAIN_4,
++                                                     C2Config::LEVEL_HEVC_MAIN_4_1,
++                                                     C2Config::LEVEL_HEVC_MAIN_5,
++                                                     C2Config::LEVEL_HEVC_MAIN_5_1})})
++                        .withSetter(HEVCProfileLevelSetter, mInputVisibleSize, mFrameRate, mBitrate)
++                        .build());
+     } else {
+         ALOGE("Unsupported component name: %s", name.c_str());
+         mInitStatus = C2_BAD_VALUE;
+diff --git a/components/include/v4l2_codec2/components/EncodeInterface.h b/components/include/v4l2_codec2/components/EncodeInterface.h
+index e59f58c..796bd3c 100644
+--- a/components/include/v4l2_codec2/components/EncodeInterface.h
++++ b/components/include/v4l2_codec2/components/EncodeInterface.h
+@@ -66,6 +66,10 @@ protected:
+                                      const C2P<C2StreamPictureSizeInfo::input>& videosize,
+                                      const C2P<C2StreamFrameRateInfo::output>& frameRate,
+                                      const C2P<C2StreamBitrateInfo::output>& bitrate);
++    static C2R HEVCProfileLevelSetter(bool mayBlock, C2P<C2StreamProfileLevelInfo::output>& info,
++                                      const C2P<C2StreamPictureSizeInfo::input>& videosize,
++                                      const C2P<C2StreamFrameRateInfo::output>& frameRate,
++                                      const C2P<C2StreamBitrateInfo::output>& bitrate);
+ 
+     static C2R SizeSetter(bool mayBlock, C2P<C2StreamPictureSizeInfo::input>& videoSize);
+ 
+diff --git a/tests/c2_comp_intf/C2VEACompIntf_test.cpp b/tests/c2_comp_intf/C2VEACompIntf_test.cpp
+index cc1a5c0..6dc8a97 100644
+--- a/tests/c2_comp_intf/C2VEACompIntf_test.cpp
++++ b/tests/c2_comp_intf/C2VEACompIntf_test.cpp
+@@ -28,7 +28,7 @@ constexpr const char* MEDIA_MIMETYPE_VIDEO_RAW = "video/raw";
+ constexpr const char* MEDIA_MIMETYPE_VIDEO_AVC = "video/avc";
+ 
+ constexpr C2Allocator::id_t kInputAllocators[] = {C2PlatformAllocatorStore::GRALLOC};
+-constexpr C2Allocator::id_t kOutputAllocators[] = {C2PlatformAllocatorStore::BLOB};
++constexpr C2Allocator::id_t kOutputAllocators[] = {C2AllocatorStore::DEFAULT_LINEAR};
+ constexpr C2BlockPool::local_id_t kDefaultOutputBlockPool = C2BlockPool::BASIC_LINEAR;
+ 
+ class C2VEACompIntfTest: public C2CompIntfTest {
+diff --git a/v4l2/V4L2ComponentCommon.cpp b/v4l2/V4L2ComponentCommon.cpp
+index 2123bd0..1612982 100644
+--- a/v4l2/V4L2ComponentCommon.cpp
++++ b/v4l2/V4L2ComponentCommon.cpp
+@@ -15,6 +15,7 @@ namespace android {
+ const std::string V4L2ComponentName::kH264Encoder = "c2.v4l2.avc.encoder";
+ const std::string V4L2ComponentName::kVP8Encoder = "c2.v4l2.vp8.encoder";
+ const std::string V4L2ComponentName::kVP9Encoder = "c2.v4l2.vp9.encoder";
++const std::string V4L2ComponentName::kHEVCEncoder = "c2.v4l2.hevc.encoder";
+ 
+ const std::string V4L2ComponentName::kH264Decoder = "c2.v4l2.avc.decoder";
+ const std::string V4L2ComponentName::kVP8Decoder = "c2.v4l2.vp8.decoder";
+@@ -29,7 +30,7 @@ const std::string V4L2ComponentName::kHEVCSecureDecoder = "c2.v4l2.hevc.decoder.
+ // static
+ bool V4L2ComponentName::isValid(const std::string& name) {
+     return name == kH264Encoder || name == kVP8Encoder || name == kVP9Encoder ||
+-           name == kH264Decoder || name == kVP8Decoder || name == kVP9Decoder ||
++           name == kHEVCEncoder || name == kH264Decoder || name == kVP8Decoder || name == kVP9Decoder ||
+            name == kHEVCDecoder || name == kAV1Decoder || name == kH264SecureDecoder ||
+            name == kVP8SecureDecoder || name == kVP9SecureDecoder || name == kHEVCSecureDecoder;
+ }
+@@ -38,7 +39,8 @@ bool V4L2ComponentName::isValid(const std::string& name) {
+ bool V4L2ComponentName::isEncoder(const std::string& name) {
+     ALOG_ASSERT(isValid(name));
+ 
+-    return name == kH264Encoder || name == kVP8Encoder || name == kVP9Encoder;
++    return name == kH264Encoder || name == kVP8Encoder || name == kVP9Encoder ||
++           name == kHEVCEncoder;
+ }
+ 
+ // static
+@@ -67,6 +69,7 @@ std::optional<VideoCodec> V4L2ComponentName::getCodec(const std::string& name) {
+             {kVP9Encoder, VideoCodec::VP9},
+ 
+             {kHEVCDecoder, VideoCodec::HEVC}, {kHEVCSecureDecoder, VideoCodec::HEVC},
++            {kHEVCEncoder, VideoCodec::HEVC},
+ 
+             {kAV1Decoder, VideoCodec::AV1},
+     };
+diff --git a/v4l2/V4L2ComponentStore.cpp b/v4l2/V4L2ComponentStore.cpp
+index d5b4901..e00bceb 100644
+--- a/v4l2/V4L2ComponentStore.cpp
++++ b/v4l2/V4L2ComponentStore.cpp
+@@ -47,6 +47,9 @@ std::shared_ptr<C2ComponentStore> V4L2ComponentStore::Create() {
+     if (property_get_bool("ro.vendor.v4l2_codec2.encoder.supported.vp9", false))
+         builder.encoder(V4L2ComponentName::kVP9Encoder, VideoCodec::VP9,
+                         &V4L2ComponentFactory::create);
++    if (property_get_bool("ro.vendor.v4l2_codec2.encoder.supported.hevc", false))
++        builder.encoder(V4L2ComponentName::kHEVCEncoder, VideoCodec::HEVC,
++                        &V4L2ComponentFactory::create);
+ 
+     if (property_get_bool("ro.vendor.v4l2_codec2.decoder.supported.h264", false))
+         builder.decoder(V4L2ComponentName::kH264Decoder, VideoCodec::H264,
+diff --git a/v4l2/V4L2EncodeComponent.cpp b/v4l2/V4L2EncodeComponent.cpp
+index e3b9b14..90d6bdd 100644
+--- a/v4l2/V4L2EncodeComponent.cpp
++++ b/v4l2/V4L2EncodeComponent.cpp
+@@ -65,12 +65,13 @@ bool V4L2EncodeComponent::initializeEncoder() {
+     // Get the requested profile and level.
+     C2Config::profile_t outputProfile = mInterface->getOutputProfile();
+ 
+-    // CSD only needs to be extracted when using an H.264 profile.
+-    mExtractCSD = isH264Profile(outputProfile);
++    // CSD only needs to be extracted when using an H.264 or HEVC profile.
++    mExtractCSD = isH264Profile(outputProfile) ||
++                  isValidProfileForCodec(VideoCodec::HEVC, outputProfile);
+ 
+-    std::optional<uint8_t> h264Level;
+-    if (isH264Profile(outputProfile)) {
+-        h264Level = c2LevelToV4L2Level(mInterface->getOutputLevel());
++    std::optional<uint8_t> level;
++    if (mExtractCSD) {
++        level = c2LevelToV4L2Level(mInterface->getOutputLevel());
+     }
+ 
+     // Get the stride used by the C2 framework, as this might be different from the stride used by
+@@ -95,7 +96,7 @@ bool V4L2EncodeComponent::initializeEncoder() {
+     mBitrate = mInterface->getBitrate();
+ 
+     mEncoder = V4L2Encoder::create(
+-            outputProfile, h264Level, mInterface->getInputVisibleSize(), *stride,
++            outputProfile, level, mInterface->getInputVisibleSize(), *stride,
+             mInterface->getKeyFramePeriod(), mBitrateMode, mBitrate,
+             mBitrate * VideoEncoder::kPeakBitrateMultiplier,
+             ::base::BindRepeating(&V4L2EncodeComponent::fetchOutputBlock, mWeakThis),
+diff --git a/v4l2/V4L2Encoder.cpp b/v4l2/V4L2Encoder.cpp
+index 928346e..af1ce6a 100644
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -590,7 +590,7 @@ bool V4L2Encoder::configureOutputFormat(C2Config::profile_t outputProfile) {
+ }
+ 
+ bool V4L2Encoder::configureDevice(C2Config::profile_t outputProfile,
+-                                  std::optional<const uint8_t> outputH264Level) {
++                                  std::optional<const uint8_t> outputLevel) {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+ 
+@@ -608,17 +608,21 @@ bool V4L2Encoder::configureDevice(C2Config::profile_t outputProfile,
+     mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_MB_RC_ENABLE, 1),
+                                                 V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_GOP_SIZE, 0)});
+ 
++    if (outputProfile == C2Config::PROFILE_HEVC_MAIN) {
++        return configureHEVC(outputLevel);
++    }
++
+     // All controls below are H.264-specific, so we can return here if the profile is not H.264.
+     if (outputProfile >= C2Config::PROFILE_AVC_BASELINE &&
+         outputProfile <= C2Config::PROFILE_AVC_ENHANCED_MULTIVIEW_DEPTH_HIGH) {
+-        return configureH264(outputProfile, outputH264Level);
++        return configureH264(outputProfile, outputLevel);
+     }
+ 
+     return true;
+ }
+ 
+ bool V4L2Encoder::configureH264(C2Config::profile_t outputProfile,
+-                                std::optional<const uint8_t> outputH264Level) {
++                                std::optional<const uint8_t> outputLevel) {
+     // When encoding H.264 we want to prepend SPS and PPS to each IDR for resilience. Some
+     // devices support this through the V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR control.
+     // Otherwise we have to cache the latest SPS and PPS and inject these manually.
+@@ -656,7 +660,7 @@ bool V4L2Encoder::configureH264(C2Config::profile_t outputProfile,
+ 
+     // Set H.264 output level. Use Level 4.0 as fallback default.
+     int32_t h264Level =
+-            static_cast<int32_t>(outputH264Level.value_or(V4L2_MPEG_VIDEO_H264_LEVEL_4_0));
++            static_cast<int32_t>(outputLevel.value_or(V4L2_MPEG_VIDEO_H264_LEVEL_4_0));
+     h264Ctrls.emplace_back(V4L2_CID_MPEG_VIDEO_H264_LEVEL, h264Level);
+ 
+     // Ask not to put SPS and PPS into separate bitstream buffers.
+@@ -669,6 +673,35 @@ bool V4L2Encoder::configureH264(C2Config::profile_t outputProfile,
+     return true;
+ }
+ 
++bool V4L2Encoder::configureHEVC(std::optional<const uint8_t> outputLevel) {
++    if (!mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG,
++                              {V4L2ExtCtrl(V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
++                                           V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN)})) {
++        ALOGE("Failed setting the HEVC profile");
++        return false;
++    }
++
++    // As for H.264, each key frame gets the parameter sets, for resilience.
++    mInjectHEVCParamsBeforeIDR = true;
++
++    std::vector<V4L2ExtCtrl> hevcCtrls;
++    // No B-frames, for lowest decoding latency.
++    hevcCtrls.emplace_back(V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
++    // The highest value for 8 bits per sample.
++    hevcCtrls.emplace_back(V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP, 51);
++    hevcCtrls.emplace_back(
++            V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
++            static_cast<int32_t>(outputLevel.value_or(V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1)));
++    // Ask not to put the parameter sets into separate bitstream buffers.
++    hevcCtrls.emplace_back(V4L2_CID_MPEG_VIDEO_HEADER_MODE,
++                           V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
++
++    // Ignore return value as these controls are optional.
++    mDevice->setExtCtrls(V4L2_CTRL_CLASS_MPEG, std::move(hevcCtrls));
++
++    return true;
++}
++
+ bool V4L2Encoder::configureBitrateMode(C2Config::bitrate_mode_t bitrateMode) {
+     ALOGV("%s()", __func__);
+     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+@@ -920,11 +953,27 @@ bool V4L2Encoder::dequeueOutputBuffer() {
+           timestamp.InMicroseconds(), buffer->bufferId(), encodedDataSize, buffer->isLast());
+ 
+     if (encodedDataSize > 0) {
++        const uint8_t* src = static_cast<const uint8_t*>(buffer->getPlaneMapping(0));
++        if (!src) {
++            ALOGE("Failed to get the encoded frame");
++            onError();
++            return false;
++        }
++        src += buffer->getPlaneDataOffset(0);
++
++        // Only the first HEVC key frame comes with the parameter sets.
++        const size_t frameSize = encodedDataSize;
++        size_t paramsSize = 0;
++        if (mInjectHEVCParamsBeforeIDR && buffer->isKeyframe() &&
++            !extractHEVCParameterSets(src, frameSize, &mCachedHEVCParams)) {
++            paramsSize = mCachedHEVCParams.size();
++        }
++        encodedDataSize += paramsSize;
++
+         // The device keeps a fixed set of output buffers, so copy the frame into a client block.
+         std::unique_ptr<BitstreamBuffer> bitstreamBuffer;
+-        mFetchOutputBufferCb.Run(mOutputBufferSize, &bitstreamBuffer);
+-        const uint8_t* src = static_cast<const uint8_t*>(buffer->getPlaneMapping(0));
+-        if (!bitstreamBuffer || !bitstreamBuffer->dmabuf || !src) {
++        mFetchOutputBufferCb.Run(mOutputBufferSize + paramsSize, &bitstreamBuffer);
++        if (!bitstreamBuffer || !bitstreamBuffer->dmabuf) {
+             ALOGE("Failed to get memory for the encoded frame");
+             onError();
+             return false;
+@@ -937,7 +986,8 @@ bool V4L2Encoder::dequeueOutputBuffer() {
+                 onError();
+                 return false;
+             }
+-            memcpy(dst.data(), src + buffer->getPlaneDataOffset(0), encodedDataSize);
++            if (paramsSize > 0) memcpy(dst.data(), mCachedHEVCParams.data(), paramsSize);
++            memcpy(dst.data() + paramsSize, src, frameSize);
+         }
+ 
+         if (!mInjectParamsBeforeIDR) {
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2ComponentCommon.h b/v4l2/include/v4l2_codec2/v4l2/V4L2ComponentCommon.h
+index 1e7996c..20405d1 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2ComponentCommon.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2ComponentCommon.h
+@@ -16,6 +16,7 @@ struct V4L2ComponentName {
+     static const std::string kH264Encoder;
+     static const std::string kVP8Encoder;
+     static const std::string kVP9Encoder;
++    static const std::string kHEVCEncoder;
+ 
+     static const std::string kH264Decoder;
+     static const std::string kVP8Decoder;
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h
+index 43e3f34..c0bda52 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Encoder.h
+@@ -97,10 +97,12 @@ private:
+     bool configureOutputFormat(C2Config::profile_t outputProfile);
+     // Configure required and optional controls on the V4L2 device.
+     bool configureDevice(C2Config::profile_t outputProfile,
+-                         std::optional<const uint8_t> outputH264Level);
++                         std::optional<const uint8_t> outputLevel);
+     // Configure required and optional H.264 controls on the V4L2 device.
+     bool configureH264(C2Config::profile_t outputProfile,
+-                       std::optional<const uint8_t> outputH264Level);
++                       std::optional<const uint8_t> outputLevel);
++    // Configure the HEVC-specific settings.
++    bool configureHEVC(std::optional<const uint8_t> outputLevel);
+     // Configure the specified bitrate mode on the V4L2 device.
+     bool configureBitrateMode(C2Config::bitrate_mode_t bitrateMode);
+ 
+@@ -166,6 +168,11 @@ private:
+     std::vector<uint8_t> mCachedSPS;
+     std::vector<uint8_t> mCachedPPS;
+ 
++    // Whether to prepend the parameter sets to HEVC key frames that lack them, and the latest VPS,
++    // SPS and PPS (with start codes).
++    bool mInjectHEVCParamsBeforeIDR = false;
++    std::vector<uint8_t> mCachedHEVCParams;
++
+     // The V4L2 device and associated queues used to interact with the device.
+     scoped_refptr<V4L2Device> mDevice;
+     scoped_refptr<V4L2Queue> mInputQueue;

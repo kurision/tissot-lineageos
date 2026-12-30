@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Wed, 30 Dec 2026 03:28:29 +0545
+Subject: [PATCH] glib: look for the D-Bus system bus in /data/vendor
+
+init starts services with AT_SECURE once SELinux is enforcing, and GIO ignores
+DBUS_SYSTEM_BUS_ADDRESS then. ModemManager could not start because of this.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ android/config/config.h | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/android/config/config.h b/android/config/config.h
+index ae7981f..ea82b48 100644
+--- a/android/config/config.h
++++ b/android/config/config.h
+@@ -374,7 +374,9 @@
+ #define GLIB_LOCALSTATEDIR "/data/local/tmp/var"
+ 
+ /* Converted from: glib_conf.set_quoted('GLIB_RUNSTATEDIR', ...) */
+-#define GLIB_RUNSTATEDIR "/run"
++/* The bus socket is in /data/vendor/dbus. DBUS_SYSTEM_BUS_ADDRESS is ignored in
++ * services: init starts them with AT_SECURE once SELinux is enforcing. */
++#define GLIB_RUNSTATEDIR "/data/vendor"
+ 
+ /* Converted from: optional dependency checks (disabled by default per guidelines) */
+ /* #undef HAVE_LIBMOUNT */

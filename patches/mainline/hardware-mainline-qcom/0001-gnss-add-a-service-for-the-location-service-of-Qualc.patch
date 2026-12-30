@@ -1,0 +1,1158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Wed, 30 Dec 2026 03:28:42 +0545
+Subject: [PATCH] gnss: add a service for the location service of Qualcomm
+ modems
+
+It talks QMI LOC to the modem over QRTR and reports positions, satellites and
+NMEA to Android.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ gnss/Android.bp                               |  42 ++
+ gnss/Gnss.cpp                                 | 470 ++++++++++++++++++
+ gnss/Gnss.h                                   | 109 ++++
+ gnss/LocReports.cpp                           | 133 +++++
+ gnss/LocReports.h                             |  31 ++
+ gnss/QmiMessage.h                             | 107 ++++
+ gnss/android.hardware.gnss-service.qmi-loc.rc |   4 +
+ .../android.hardware.gnss-service.qmi-loc.xml |   7 +
+ gnss/main.cpp                                 |  23 +
+ gnss/tests/LocReportsTest.cpp                 | 139 ++++++
+ 10 files changed, 1065 insertions(+)
+ create mode 100644 gnss/Android.bp
+ create mode 100644 gnss/Gnss.cpp
+ create mode 100644 gnss/Gnss.h
+ create mode 100644 gnss/LocReports.cpp
+ create mode 100644 gnss/LocReports.h
+ create mode 100644 gnss/QmiMessage.h
+ create mode 100644 gnss/android.hardware.gnss-service.qmi-loc.rc
+ create mode 100644 gnss/android.hardware.gnss-service.qmi-loc.xml
+ create mode 100644 gnss/main.cpp
+ create mode 100644 gnss/tests/LocReportsTest.cpp
+
+diff --git a/gnss/Android.bp b/gnss/Android.bp
+new file mode 100644
+index 0000000..fa37ee6
+--- /dev/null
++++ b/gnss/Android.bp
+@@ -0,0 +1,42 @@
++//
++// SPDX-FileCopyrightText: The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++cc_defaults {
++    name: "gnss_qmi_loc_defaults",
++    vendor: true,
++    cflags: [
++        "-Wall",
++        "-Wextra",
++        "-Werror",
++    ],
++    srcs: ["LocReports.cpp"],
++    shared_libs: [
++        "android.hardware.gnss-V4-ndk",
++        "libbase",
++        "libbinder_ndk",
++        "liblog",
++        "libutils",
++    ],
++}
++
++cc_binary {
++    name: "android.hardware.gnss-service.qmi-loc",
++    defaults: ["gnss_qmi_loc_defaults"],
++    relative_install_path: "hw",
++    init_rc: ["android.hardware.gnss-service.qmi-loc.rc"],
++    vintf_fragments: ["android.hardware.gnss-service.qmi-loc.xml"],
++    srcs: [
++        "Gnss.cpp",
++        "main.cpp",
++    ],
++    shared_libs: ["libqrtr"],
++}
++
++cc_test {
++    name: "gnss_qmi_loc_test",
++    defaults: ["gnss_qmi_loc_defaults"],
++    local_include_dirs: ["."],
++    srcs: ["tests/LocReportsTest.cpp"],
++}
+diff --git a/gnss/Gnss.cpp b/gnss/Gnss.cpp
+new file mode 100644
+index 0000000..a9ccf24
+--- /dev/null
++++ b/gnss/Gnss.cpp
+@@ -0,0 +1,470 @@
++//
++// SPDX-FileCopyrightText: The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++#define LOG_TAG "GnssQmiLoc"
++
++#include "Gnss.h"
++
++#include <aidl/android/hardware/gnss/BnGnssConfiguration.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cerrno>
++#include <cstdint>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include <android-base/logging.h>
++#include <linux/qrtr.h>
++#include <utils/SystemClock.h>
++
++extern "C" {
++#include <libqrtr.h>
++}
++
++#include "LocReports.h"
++
++namespace aidl::android::hardware::gnss {
++
++namespace {
++
++using ::ndk::ScopedAStatus;
++using GnssStatusValue = IGnssCallback::GnssStatusValue;
++
++constexpr uint32_t kLocService = 16;
++constexpr size_t kMaxPacketSize = 16384;
++constexpr std::chrono::seconds kRetryDelay{1};
++
++// Messages of the location service.
++constexpr uint16_t kRegisterEvents = 0x0021;
++constexpr uint16_t kStart = 0x0022;
++constexpr uint16_t kStop = 0x0023;
++constexpr uint16_t kPositionReport = 0x0024;
++constexpr uint16_t kSatelliteReport = 0x0025;
++constexpr uint16_t kNmea = 0x0026;
++constexpr uint16_t kTimeRequest = 0x0028;
++constexpr uint16_t kPositionRequest = 0x002a;
++constexpr uint16_t kEngineState = 0x002b;
++constexpr uint16_t kInjectTime = 0x0038;
++constexpr uint16_t kInjectPosition = 0x0039;
++constexpr uint16_t kSetNmeaTypes = 0x003e;
++constexpr uint16_t kDeleteAssistanceData = 0x0044;
++constexpr uint16_t kSetOperationMode = 0x004a;
++
++// Position, satellites, NMEA, time and position requests, engine state.
++constexpr uint64_t kEvents = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7;
++// GGA, RMC, GSV, GSA, VTG, GLGSV, GNGSA.
++constexpr uint32_t kNmeaTypes = 0x19f;
++constexpr uint32_t kStandalone = 4;
++constexpr uint8_t kSessionId = 1;
++constexpr uint32_t kPeriodicFixes = 1;
++constexpr uint32_t kSingleFix = 2;
++constexpr uint32_t kNoIntermediateReports = 2;
++constexpr uint32_t kEngineOn = 1;
++
++ScopedAStatus Unsupported() {
++    return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
++}
++
++// There is nothing to configure, but the framework needs the interface: it uses
++// its version without a null check when the modem asks for a position.
++class GnssConfiguration : public BnGnssConfiguration {
++  public:
++    ScopedAStatus setSuplVersion(int32_t) override { return Unsupported(); }
++    ScopedAStatus setSuplMode(int32_t) override { return Unsupported(); }
++    ScopedAStatus setLppProfile(int32_t) override { return Unsupported(); }
++    ScopedAStatus setGlonassPositioningProtocol(int32_t) override { return Unsupported(); }
++    ScopedAStatus setEmergencySuplPdn(bool) override { return Unsupported(); }
++    ScopedAStatus setEsExtensionSec(int32_t) override { return Unsupported(); }
++    ScopedAStatus setBlocklist(const std::vector<BlocklistedSource>&) override {
++        return Unsupported();
++    }
++};
++
++ScopedAStatus Failed() {
++    return ScopedAStatus::fromServiceSpecificError(IGnss::ERROR_GENERIC);
++}
++
++}  // namespace
++
++Gnss::Gnss()
++    : death_recipient_(AIBinder_DeathRecipient_new([](void* cookie) {
++          LOG(WARNING) << "the framework died";
++          static_cast<Gnss*>(cookie)->close();
++      })) {}
++
++void Gnss::Run() {
++    while (true) {
++        if (socket_ < 0) Open();
++        if (socket_ < 0 || qrtr_poll(socket_, -1) < 0) {
++            std::this_thread::sleep_for(kRetryDelay);
++            continue;
++        }
++        Receive();
++    }
++}
++
++void Gnss::Open() {
++    const int fd = qrtr_open(0);
++    if (fd < 0) return;
++    if (qrtr_new_lookup(fd, kLocService, 0, 0) < 0) {
++        PLOG(ERROR) << "cannot look up the location service";
++        qrtr_close(fd);
++        return;
++    }
++    std::lock_guard<std::mutex> lock(lock_);
++    socket_ = fd;
++}
++
++void Gnss::Receive() {
++    std::vector<uint8_t> buffer(kMaxPacketSize);
++    sockaddr_qrtr from = {};
++    socklen_t from_size = sizeof(from);
++    const ssize_t size = recvfrom(socket_, buffer.data(), buffer.size(), 0,
++                                  reinterpret_cast<sockaddr*>(&from), &from_size);
++    if (size < 0) {
++        if (errno == EINTR || errno == EAGAIN) return;
++        // ENETRESET when the modem restarts.
++        PLOG(WARNING) << "receiving failed, starting over";
++        std::lock_guard<std::mutex> lock(lock_);
++        qrtr_close(socket_);
++        socket_ = -1;
++        server_.reset();
++        return;
++    }
++
++    qrtr_packet packet = {};
++    if (qrtr_decode(&packet, buffer.data(), size, &from) < 0) return;
++    switch (packet.type) {
++        case QRTR_TYPE_NEW_SERVER:
++            // An empty one ends the list of servers.
++            if (packet.service == kLocService && packet.port != 0) {
++                OnServer({packet.node, packet.port});
++            }
++            break;
++        case QRTR_TYPE_DEL_SERVER: {
++            std::lock_guard<std::mutex> lock(lock_);
++            if (server_.has_value() && server_->node == packet.node &&
++                server_->port == packet.port) {
++                LOG(WARNING) << "the location service is gone";
++                server_.reset();
++            }
++            break;
++        }
++        case QRTR_TYPE_DATA: {
++            const auto message = QmiMessage::Parse(static_cast<const uint8_t*>(packet.data),
++                                                   packet.data_len);
++            if (!message.has_value()) break;
++            if (message->type() == QmiMessage::Type::kIndication) {
++                OnIndication(*message);
++            } else if (const auto result = message->Bytes(0x02);
++                       result.has_value() && result->size() == 4 && (*result)[0] != 0) {
++                LOG(WARNING) << "request " << message->id() << " failed: error "
++                             << QmiMessage::Load<uint16_t>(result->data() + 2);
++            }
++            break;
++        }
++        default:
++            break;
++    }
++}
++
++void Gnss::OnServer(const Server& server) {
++    std::lock_guard<std::mutex> lock(lock_);
++    LOG(INFO) << "location service at " << server.node << ":" << server.port;
++    server_ = server;
++    SendLocked(Request(kRegisterEvents).Add<uint64_t>(0x01, kEvents));
++    SendLocked(Request(kSetOperationMode).Add<uint32_t>(0x01, kStandalone));
++    SendLocked(Request(kSetNmeaTypes).Add<uint32_t>(0x01, kNmeaTypes));
++    if (started_) StartSessionLocked();
++}
++
++void Gnss::OnIndication(const QmiMessage& message) {
++    const auto callback = this->callback();
++    if (callback == nullptr) return;
++    bool satellites_wanted;
++    bool nmea_wanted;
++    {
++        std::lock_guard<std::mutex> lock(lock_);
++        // Reports of the session before, still on their way.
++        if (!started_ && message.id() != kEngineState) return;
++        satellites_wanted = satellites_wanted_;
++        nmea_wanted = nmea_wanted_;
++    }
++
++    switch (message.id()) {
++        case kPositionReport: {
++            auto location = ParsePosition(message);
++            if (!location.has_value()) {
++                used_.clear();
++                break;
++            }
++            used_ = ParseSatellitesUsed(message);
++            location->elapsedRealtime.flags = ElapsedRealtime::HAS_TIMESTAMP_NS;
++            location->elapsedRealtime.timestampNs = ::android::elapsedRealtimeNano();
++            callback->gnssLocationCb(*location);
++            break;
++        }
++        case kSatelliteReport:
++            if (satellites_wanted) callback->gnssSvStatusCb(ParseSatellites(message, used_));
++            break;
++        case kNmea:
++            if (const auto bytes = message.Bytes(0x01); nmea_wanted && bytes.has_value()) {
++                const auto now = std::chrono::system_clock::now().time_since_epoch();
++                std::string sentence(bytes->begin(), bytes->end());
++                // Without a terminator, if there is one.
++                sentence.resize(std::min(sentence.size(), sentence.find('\0')));
++                callback->gnssNmeaCb(
++                        std::chrono::duration_cast<std::chrono::milliseconds>(now).count(),
++                        sentence);
++            }
++            break;
++        case kTimeRequest:
++            callback->gnssRequestTimeCb();
++            break;
++        case kPositionRequest:
++            callback->gnssRequestLocationCb(/*independentFromGnss=*/true,
++                                            /*isUserEmergency=*/false);
++            break;
++        case kEngineState:
++            callback->gnssStatusCb(message.Get<uint32_t>(0x01) == kEngineOn
++                                           ? GnssStatusValue::ENGINE_ON
++                                           : GnssStatusValue::ENGINE_OFF);
++            break;
++        default:
++            break;
++    }
++}
++
++QmiMessage Gnss::Request(uint16_t id) {
++    return QmiMessage(QmiMessage::Type::kRequest, ++transaction_, id);
++}
++
++bool Gnss::SendLocked(const QmiMessage& message) {
++    if (!server_.has_value() || socket_ < 0) return false;
++    const auto data = message.Serialize();
++    if (qrtr_sendto(socket_, server_->node, server_->port, data.data(), data.size()) < 0) {
++        PLOG(ERROR) << "cannot send request " << message.id();
++        return false;
++    }
++    return true;
++}
++
++bool Gnss::StartSessionLocked() {
++    return SendLocked(Request(kStart)
++                              .Add<uint8_t>(0x01, kSessionId)
++                              .Add<uint32_t>(0x10, single_ ? kSingleFix : kPeriodicFixes)
++                              .Add<uint32_t>(0x12, kNoIntermediateReports)
++                              .Add<uint32_t>(0x13, interval_ms_));
++}
++
++void Gnss::StopSessionLocked() {
++    SendLocked(Request(kStop).Add<uint8_t>(0x01, kSessionId));
++}
++
++std::shared_ptr<IGnssCallback> Gnss::callback() {
++    std::lock_guard<std::mutex> lock(lock_);
++    return callback_;
++}
++
++ScopedAStatus Gnss::setCallback(const std::shared_ptr<IGnssCallback>& callback) {
++    if (callback == nullptr) {
++        return ScopedAStatus::fromServiceSpecificError(ERROR_INVALID_ARGUMENT);
++    }
++    {
++        std::lock_guard<std::mutex> lock(lock_);
++        callback_ = callback;
++    }
++    AIBinder_linkToDeath(callback->asBinder().get(), death_recipient_.get(), this);
++
++    callback->gnssSetCapabilitiesCb(IGnssCallback::CAPABILITY_SCHEDULING |
++                                    IGnssCallback::CAPABILITY_SINGLE_SHOT |
++                                    IGnssCallback::CAPABILITY_ON_DEMAND_TIME);
++    IGnssCallback::GnssSystemInfo info;
++    // No raw measurements, which Android expects of anything newer.
++    info.yearOfHw = 2015;
++    info.name = "Qualcomm modem, QMI location service";
++    callback->gnssSetSystemInfoCb(info);
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus Gnss::close() {
++    stop();
++    std::lock_guard<std::mutex> lock(lock_);
++    callback_.reset();
++    satellites_wanted_ = nmea_wanted_ = false;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus Gnss::start() {
++    std::shared_ptr<IGnssCallback> callback;
++    {
++        std::lock_guard<std::mutex> lock(lock_);
++        // Without a modem the session starts when there is one.
++        started_ = true;
++        if (server_.has_value() && !StartSessionLocked()) {
++            started_ = false;
++            return Failed();
++        }
++        callback = callback_;
++    }
++    if (callback != nullptr) callback->gnssStatusCb(GnssStatusValue::SESSION_BEGIN);
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus Gnss::stop() {
++    std::shared_ptr<IGnssCallback> callback;
++    {
++        std::lock_guard<std::mutex> lock(lock_);
++        if (!started_) return ScopedAStatus::ok();
++        started_ = false;
++        StopSessionLocked();
++        callback = callback_;
++    }
++    if (callback != nullptr) callback->gnssStatusCb(GnssStatusValue::SESSION_END);
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus Gnss::startSvStatus() {
++    std::lock_guard<std::mutex> lock(lock_);
++    satellites_wanted_ = true;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus Gnss::stopSvStatus() {
++    std::lock_guard<std::mutex> lock(lock_);
++    satellites_wanted_ = false;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus Gnss::startNmea() {
++    std::lock_guard<std::mutex> lock(lock_);
++    nmea_wanted_ = true;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus Gnss::stopNmea() {
++    std::lock_guard<std::mutex> lock(lock_);
++    nmea_wanted_ = false;
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus Gnss::injectTime(int64_t time_ms, int64_t time_reference_ms,
++                               int32_t uncertainty_ms) {
++    const int64_t now_ms = time_ms + ::android::elapsedRealtime() - time_reference_ms;
++    std::lock_guard<std::mutex> lock(lock_);
++    const bool sent = SendLocked(Request(kInjectTime)
++                                         .Add<uint64_t>(0x01, now_ms)
++                                         .Add<uint32_t>(0x02, std::max(uncertainty_ms, 1)));
++    return sent ? ScopedAStatus::ok() : Failed();
++}
++
++ScopedAStatus Gnss::InjectPosition(const GnssLocation& location) {
++    constexpr int kNeeded = GnssLocation::HAS_LAT_LONG | GnssLocation::HAS_HORIZONTAL_ACCURACY;
++    if ((location.gnssLocationFlags & kNeeded) != kNeeded) {
++        return ScopedAStatus::fromServiceSpecificError(ERROR_INVALID_ARGUMENT);
++    }
++    std::lock_guard<std::mutex> lock(lock_);
++    auto request = Request(kInjectPosition);
++    request.Add<double>(0x10, location.latitudeDegrees)
++            .Add<double>(0x11, location.longitudeDegrees)
++            .Add<float>(0x12, location.horizontalAccuracyMeters)
++            .Add<uint8_t>(0x13, 68);
++    if (location.elapsedRealtime.flags & ElapsedRealtime::HAS_TIMESTAMP_NS) {
++        const int64_t age_ns =
++                ::android::elapsedRealtimeNano() - location.elapsedRealtime.timestampNs;
++        request.Add<uint32_t>(0x1c, std::clamp<int64_t>(age_ns / 1'000'000, 0, UINT32_MAX));
++    }
++    return SendLocked(request) ? ScopedAStatus::ok() : Failed();
++}
++
++ScopedAStatus Gnss::injectLocation(const GnssLocation& location) {
++    return InjectPosition(location);
++}
++
++ScopedAStatus Gnss::injectBestLocation(const GnssLocation& location) {
++    return InjectPosition(location);
++}
++
++ScopedAStatus Gnss::deleteAidingData(GnssAidingData flags) {
++    if (flags != GnssAidingData::ALL) return Unsupported();
++    std::lock_guard<std::mutex> lock(lock_);
++    return SendLocked(Request(kDeleteAssistanceData).Add<uint8_t>(0x01, 1)) ? ScopedAStatus::ok()
++                                                                            : Failed();
++}
++
++ScopedAStatus Gnss::setPositionMode(const PositionModeOptions& options) {
++    std::lock_guard<std::mutex> lock(lock_);
++    single_ = options.recurrence == GnssPositionRecurrence::RECURRENCE_SINGLE;
++    // The modem reports once per second at most.
++    interval_ms_ = std::max(options.minIntervalMs, 1000);
++    if (started_ && server_.has_value()) {
++        StopSessionLocked();
++        if (!StartSessionLocked()) return Failed();
++    }
++    return ScopedAStatus::ok();
++}
++
++// The framework uses the result of these without a null check when the call
++// succeeds, so an extension that is missing has to be reported as an error.
++ScopedAStatus Gnss::getExtensionPsds(std::shared_ptr<IGnssPsds>*) {
++    return Unsupported();
++}
++
++ScopedAStatus Gnss::getExtensionGnssBatching(std::shared_ptr<IGnssBatching>*) {
++    return Unsupported();
++}
++
++ScopedAStatus Gnss::getExtensionGnssGeofence(std::shared_ptr<IGnssGeofence>*) {
++    return Unsupported();
++}
++
++ScopedAStatus Gnss::getExtensionGnssNavigationMessage(
++        std::shared_ptr<IGnssNavigationMessageInterface>*) {
++    return Unsupported();
++}
++
++ScopedAStatus Gnss::getExtensionMeasurementCorrections(
++        std::shared_ptr<measurement_corrections::IMeasurementCorrectionsInterface>*) {
++    return Unsupported();
++}
++
++ScopedAStatus Gnss::getExtensionGnssConfiguration(std::shared_ptr<IGnssConfiguration>* out) {
++    *out = ndk::SharedRefBase::make<GnssConfiguration>();
++    return ScopedAStatus::ok();
++}
++
++ScopedAStatus Gnss::getExtensionGnssMeasurement(std::shared_ptr<IGnssMeasurementInterface>*) {
++    return Unsupported();
++}
++
++ScopedAStatus Gnss::getExtensionGnssPowerIndication(std::shared_ptr<IGnssPowerIndication>*) {
++    return Unsupported();
++}
++
++ScopedAStatus Gnss::getExtensionAGnss(std::shared_ptr<IAGnss>*) {
++    return Unsupported();
++}
++
++ScopedAStatus Gnss::getExtensionAGnssRil(std::shared_ptr<IAGnssRil>*) {
++    return Unsupported();
++}
++
++ScopedAStatus Gnss::getExtensionGnssDebug(std::shared_ptr<IGnssDebug>*) {
++    return Unsupported();
++}
++
++ScopedAStatus Gnss::getExtensionGnssVisibilityControl(
++        std::shared_ptr<visibility_control::IGnssVisibilityControl>*) {
++    return Unsupported();
++}
++
++ScopedAStatus Gnss::getExtensionGnssAntennaInfo(std::shared_ptr<IGnssAntennaInfo>*) {
++    return Unsupported();
++}
++
++}  // namespace aidl::android::hardware::gnss
+diff --git a/gnss/Gnss.h b/gnss/Gnss.h
+new file mode 100644
+index 0000000..71ee26c
+--- /dev/null
++++ b/gnss/Gnss.h
+@@ -0,0 +1,109 @@
++//
++// SPDX-FileCopyrightText: The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++#pragma once
++
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <set>
++
++#include <aidl/android/hardware/gnss/BnGnss.h>
++#include <android/binder_auto_utils.h>
++
++#include "QmiMessage.h"
++
++namespace aidl::android::hardware::gnss {
++
++// IGnss on top of the location service (LOC) of Qualcomm modems, over QRTR.
++//
++// One thread (Run()) receives everything the modem sends. Requests are sent
++// from binder threads as well; their responses are only checked for errors.
++class Gnss : public BnGnss {
++  public:
++    Gnss();
++
++    // Receives forever.
++    [[noreturn]] void Run();
++
++    ::ndk::ScopedAStatus setCallback(const std::shared_ptr<IGnssCallback>& callback) override;
++    ::ndk::ScopedAStatus close() override;
++    ::ndk::ScopedAStatus start() override;
++    ::ndk::ScopedAStatus stop() override;
++    ::ndk::ScopedAStatus startSvStatus() override;
++    ::ndk::ScopedAStatus stopSvStatus() override;
++    ::ndk::ScopedAStatus startNmea() override;
++    ::ndk::ScopedAStatus stopNmea() override;
++    ::ndk::ScopedAStatus injectTime(int64_t time_ms, int64_t time_reference_ms,
++                                    int32_t uncertainty_ms) override;
++    ::ndk::ScopedAStatus injectLocation(const GnssLocation& location) override;
++    ::ndk::ScopedAStatus injectBestLocation(const GnssLocation& location) override;
++    ::ndk::ScopedAStatus deleteAidingData(GnssAidingData flags) override;
++    ::ndk::ScopedAStatus setPositionMode(const PositionModeOptions& options) override;
++
++    // Not available.
++    ::ndk::ScopedAStatus getExtensionPsds(std::shared_ptr<IGnssPsds>* out) override;
++    ::ndk::ScopedAStatus getExtensionGnssConfiguration(
++            std::shared_ptr<IGnssConfiguration>* out) override;
++    ::ndk::ScopedAStatus getExtensionGnssMeasurement(
++            std::shared_ptr<IGnssMeasurementInterface>* out) override;
++    ::ndk::ScopedAStatus getExtensionGnssPowerIndication(
++            std::shared_ptr<IGnssPowerIndication>* out) override;
++    ::ndk::ScopedAStatus getExtensionGnssBatching(std::shared_ptr<IGnssBatching>* out) override;
++    ::ndk::ScopedAStatus getExtensionGnssGeofence(std::shared_ptr<IGnssGeofence>* out) override;
++    ::ndk::ScopedAStatus getExtensionGnssNavigationMessage(
++            std::shared_ptr<IGnssNavigationMessageInterface>* out) override;
++    ::ndk::ScopedAStatus getExtensionAGnss(std::shared_ptr<IAGnss>* out) override;
++    ::ndk::ScopedAStatus getExtensionAGnssRil(std::shared_ptr<IAGnssRil>* out) override;
++    ::ndk::ScopedAStatus getExtensionGnssDebug(std::shared_ptr<IGnssDebug>* out) override;
++    ::ndk::ScopedAStatus getExtensionGnssVisibilityControl(
++            std::shared_ptr<visibility_control::IGnssVisibilityControl>* out) override;
++    ::ndk::ScopedAStatus getExtensionGnssAntennaInfo(
++            std::shared_ptr<IGnssAntennaInfo>* out) override;
++    ::ndk::ScopedAStatus getExtensionMeasurementCorrections(
++            std::shared_ptr<measurement_corrections::IMeasurementCorrectionsInterface>* out)
++            override;
++
++  private:
++    // Address of the location service.
++    struct Server {
++        uint32_t node = 0;
++        uint32_t port = 0;
++    };
++
++    void Open();
++    // Handles one packet of the socket.
++    void Receive();
++    void OnServer(const Server& server);
++    void OnIndication(const QmiMessage& message);
++
++    QmiMessage Request(uint16_t id);
++    // False without a modem.
++    bool SendLocked(const QmiMessage& message);
++    bool StartSessionLocked();
++    void StopSessionLocked();
++    ::ndk::ScopedAStatus InjectPosition(const GnssLocation& location);
++    std::shared_ptr<IGnssCallback> callback();
++
++    std::mutex lock_;
++    int socket_ = -1;
++    std::optional<Server> server_;
++    uint16_t transaction_ = 0;
++    std::shared_ptr<IGnssCallback> callback_;
++    // Whether the framework wants positions. The session is started again
++    // when the modem restarts.
++    bool started_ = false;
++    bool satellites_wanted_ = false;
++    bool nmea_wanted_ = false;
++    bool single_ = false;
++    uint32_t interval_ms_ = 1000;
++
++    // Only used by Run(): satellites of the last fix.
++    std::set<uint16_t> used_;
++
++    ::ndk::ScopedAIBinder_DeathRecipient death_recipient_;
++};
++
++}  // namespace aidl::android::hardware::gnss
+diff --git a/gnss/LocReports.cpp b/gnss/LocReports.cpp
+new file mode 100644
+index 0000000..183eb4d
+--- /dev/null
++++ b/gnss/LocReports.cpp
+@@ -0,0 +1,133 @@
++//
++// SPDX-FileCopyrightText: The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++#include "LocReports.h"
++
++#include <cmath>
++
++namespace aidl::android::hardware::gnss {
++
++namespace {
++
++using GnssSvInfo = IGnssCallback::GnssSvInfo;
++using GnssSvFlags = IGnssCallback::GnssSvFlags;
++
++constexpr uint32_t kSessionSuccess = 0;
++
++// Which fields of a satellite are valid.
++constexpr uint32_t kValidSystem = 1 << 0;
++constexpr uint32_t kValidId = 1 << 1;
++constexpr uint32_t kValidNavigationData = 1 << 4;
++constexpr uint32_t kValidElevation = 1 << 5;
++constexpr uint32_t kValidAzimuth = 1 << 6;
++constexpr uint32_t kValidSignal = 1 << 7;
++
++// Android wants the radius that holds the position with 68% probability.
++double To68Percent(double radius, std::optional<uint8_t> confidence) {
++    if (!confidence.has_value() || *confidence == 0 || *confidence >= 100) return radius;
++    return radius * std::sqrt(std::log(1 - 0.68) / std::log(1 - *confidence / 100.0));
++}
++
++// Turns the satellite numbers of the modem, distinct over all systems, into
++// those of Android. False for a satellite that is not identified.
++bool Identify(uint32_t system, uint16_t id, GnssSvInfo* info) {
++    struct Range {
++        uint32_t system;
++        uint16_t first;
++        uint16_t last;
++        int offset;
++        GnssConstellationType constellation;
++    };
++    static constexpr Range kRanges[] = {
++            {1, 1, 32, 0, GnssConstellationType::GPS},
++            {2, 301, 336, -300, GnssConstellationType::GALILEO},
++            {3, 33, 64, 87, GnssConstellationType::SBAS},
++            {4, 201, 263, -200, GnssConstellationType::BEIDOU},
++            {5, 65, 96, -64, GnssConstellationType::GLONASS},
++            {6, 193, 202, 0, GnssConstellationType::QZSS},
++    };
++    for (const Range& range : kRanges) {
++        if (system != range.system || id < range.first || id > range.last) continue;
++        info->svid = id + range.offset;
++        info->constellation = range.constellation;
++        return true;
++    }
++    return false;
++}
++
++}  // namespace
++
++std::optional<GnssLocation> ParsePosition(const QmiMessage& report) {
++    const auto latitude = report.Get<double>(0x10);
++    const auto longitude = report.Get<double>(0x11);
++    if (report.Get<uint32_t>(0x01) != kSessionSuccess || !latitude || !longitude) {
++        return std::nullopt;
++    }
++
++    GnssLocation location;
++    location.gnssLocationFlags = GnssLocation::HAS_LAT_LONG;
++    location.latitudeDegrees = *latitude;
++    location.longitudeDegrees = *longitude;
++    const auto set = [&](uint8_t tag, int flag, double* field) {
++        const auto value = report.Get<float>(tag);
++        if (!value.has_value() || !std::isfinite(*value)) return;
++        *field = *value;
++        location.gnssLocationFlags |= flag;
++    };
++    set(0x12, GnssLocation::HAS_HORIZONTAL_ACCURACY, &location.horizontalAccuracyMeters);
++    set(0x18, GnssLocation::HAS_SPEED, &location.speedMetersPerSec);
++    set(0x19, GnssLocation::HAS_SPEED_ACCURACY, &location.speedAccuracyMetersPerSecond);
++    set(0x1a, GnssLocation::HAS_ALTITUDE, &location.altitudeMeters);
++    set(0x1c, GnssLocation::HAS_VERTICAL_ACCURACY, &location.verticalAccuracyMeters);
++    set(0x20, GnssLocation::HAS_BEARING, &location.bearingDegrees);
++    set(0x21, GnssLocation::HAS_BEARING_ACCURACY, &location.bearingAccuracyDegrees);
++    location.horizontalAccuracyMeters =
++            To68Percent(location.horizontalAccuracyMeters, report.Get<uint8_t>(0x16));
++    location.timestampMillis = static_cast<int64_t>(report.Get<uint64_t>(0x25).value_or(0));
++    return location;
++}
++
++std::set<uint16_t> ParseSatellitesUsed(const QmiMessage& report) {
++    std::set<uint16_t> used;
++    const auto bytes = report.Bytes(0x2c);
++    if (!bytes.has_value() || bytes->empty()) return used;
++    for (size_t i = 0; i < (*bytes)[0] && 1 + 2 * (i + 1) <= bytes->size(); ++i) {
++        used.insert(QmiMessage::Load<uint16_t>(bytes->data() + 1 + 2 * i));
++    }
++    return used;
++}
++
++std::vector<GnssSvInfo> ParseSatellites(const QmiMessage& report,
++                                        const std::set<uint16_t>& used) {
++    // Valid fields, system, ID, health, status, navigation data, elevation,
++    // azimuth, signal; packed.
++    constexpr size_t kSize = 4 + 4 + 2 + 1 + 4 + 1 + 4 + 4 + 4;
++    std::vector<GnssSvInfo> satellites;
++    const auto bytes = report.Bytes(0x10);
++    if (!bytes.has_value() || bytes->empty()) return satellites;
++    for (size_t i = 0; i < (*bytes)[0] && 1 + kSize * (i + 1) <= bytes->size(); ++i) {
++        const uint8_t* entry = bytes->data() + 1 + kSize * i;
++        const uint32_t valid = QmiMessage::Load<uint32_t>(entry);
++        const uint16_t id = QmiMessage::Load<uint16_t>(entry + 8);
++        GnssSvInfo info;
++        if (!(valid & kValidSystem) || !(valid & kValidId) ||
++            !Identify(QmiMessage::Load<uint32_t>(entry + 4), id, &info)) {
++            continue;
++        }
++        info.svFlag = static_cast<int>(GnssSvFlags::NONE);
++        if (valid & kValidNavigationData) {
++            if (entry[15] & 1) info.svFlag |= static_cast<int>(GnssSvFlags::HAS_EPHEMERIS_DATA);
++            if (entry[15] & 2) info.svFlag |= static_cast<int>(GnssSvFlags::HAS_ALMANAC_DATA);
++        }
++        if (used.count(id) != 0) info.svFlag |= static_cast<int>(GnssSvFlags::USED_IN_FIX);
++        if (valid & kValidElevation) info.elevationDegrees = QmiMessage::Load<float>(entry + 16);
++        if (valid & kValidAzimuth) info.azimuthDegrees = QmiMessage::Load<float>(entry + 20);
++        if (valid & kValidSignal) info.cN0Dbhz = QmiMessage::Load<float>(entry + 24);
++        satellites.push_back(std::move(info));
++    }
++    return satellites;
++}
++
++}  // namespace aidl::android::hardware::gnss
+diff --git a/gnss/LocReports.h b/gnss/LocReports.h
+new file mode 100644
+index 0000000..87aa453
+--- /dev/null
++++ b/gnss/LocReports.h
+@@ -0,0 +1,31 @@
++//
++// SPDX-FileCopyrightText: The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++#pragma once
++
++#include <cstdint>
++#include <optional>
++#include <set>
++#include <vector>
++
++#include <aidl/android/hardware/gnss/GnssLocation.h>
++#include <aidl/android/hardware/gnss/IGnssCallback.h>
++
++#include "QmiMessage.h"
++
++namespace aidl::android::hardware::gnss {
++
++// The position of a position report without elapsedRealtime; nullopt if it
++// has no final fix.
++std::optional<GnssLocation> ParsePosition(const QmiMessage& report);
++
++// The satellites (in the numbering of the modem) a fix was made with.
++std::set<uint16_t> ParseSatellitesUsed(const QmiMessage& report);
++
++// The satellites of a satellite report. `used`: see ParseSatellitesUsed().
++std::vector<IGnssCallback::GnssSvInfo> ParseSatellites(const QmiMessage& report,
++                                                       const std::set<uint16_t>& used);
++
++}  // namespace aidl::android::hardware::gnss
+diff --git a/gnss/QmiMessage.h b/gnss/QmiMessage.h
+new file mode 100644
+index 0000000..5b0a2be
+--- /dev/null
++++ b/gnss/QmiMessage.h
+@@ -0,0 +1,107 @@
++//
++// SPDX-FileCopyrightText: The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++#include <optional>
++#include <type_traits>
++#include <vector>
++
++namespace aidl::android::hardware::gnss {
++
++// A QMI message as sent over QRTR: a header (type, transaction, message ID,
++// length) and type-length-value elements, all little endian like the CPUs
++// this runs on.
++class QmiMessage {
++  public:
++    enum class Type : uint8_t { kRequest = 0, kResponse = 2, kIndication = 4 };
++
++    QmiMessage(Type type, uint16_t transaction, uint16_t id)
++        : type_(type), transaction_(transaction), id_(id) {}
++
++    // nullopt if `data` is no well-formed message.
++    static std::optional<QmiMessage> Parse(const uint8_t* data, size_t size) {
++        if (size < kHeaderSize) return std::nullopt;
++        QmiMessage message(static_cast<Type>(data[0]), Load<uint16_t>(data + 1),
++                           Load<uint16_t>(data + 3));
++        if (Load<uint16_t>(data + 5) != size - kHeaderSize) return std::nullopt;
++        for (size_t at = kHeaderSize; at < size;) {
++            if (size - at < kElementHeaderSize) return std::nullopt;
++            const size_t length = Load<uint16_t>(data + at + 1);
++            if (size - at - kElementHeaderSize < length) return std::nullopt;
++            at += kElementHeaderSize + length;
++        }
++        message.elements_.assign(data + kHeaderSize, data + size);
++        return message;
++    }
++
++    std::vector<uint8_t> Serialize() const {
++        std::vector<uint8_t> data;
++        data.push_back(static_cast<uint8_t>(type_));
++        Append(&data, transaction_);
++        Append(&data, id_);
++        Append(&data, static_cast<uint16_t>(elements_.size()));
++        data.insert(data.end(), elements_.begin(), elements_.end());
++        return data;
++    }
++
++    template <typename T>
++    QmiMessage& Add(uint8_t tag, T value) {
++        elements_.push_back(tag);
++        Append(&elements_, static_cast<uint16_t>(sizeof(T)));
++        Append(&elements_, value);
++        return *this;
++    }
++
++    Type type() const { return type_; }
++    uint16_t id() const { return id_; }
++
++    // The bytes of an element.
++    std::optional<std::vector<uint8_t>> Bytes(uint8_t tag) const {
++        for (size_t at = 0; at < elements_.size();) {
++            const size_t length = Load<uint16_t>(&elements_[at + 1]);
++            const auto begin = elements_.begin() + at + kElementHeaderSize;
++            if (elements_[at] == tag) return std::vector<uint8_t>(begin, begin + length);
++            at += kElementHeaderSize + length;
++        }
++        return std::nullopt;
++    }
++
++    // An element that is a single number.
++    template <typename T>
++    std::optional<T> Get(uint8_t tag) const {
++        const auto bytes = Bytes(tag);
++        if (!bytes.has_value() || bytes->size() != sizeof(T)) return std::nullopt;
++        return Load<T>(bytes->data());
++    }
++
++    template <typename T>
++    static T Load(const uint8_t* data) {
++        static_assert(std::is_arithmetic_v<T>);
++        T value;
++        memcpy(&value, data, sizeof(value));
++        return value;
++    }
++
++  private:
++    static constexpr size_t kHeaderSize = 7;
++    static constexpr size_t kElementHeaderSize = 3;
++
++    template <typename T>
++    static void Append(std::vector<uint8_t>* data, T value) {
++        static_assert(std::is_arithmetic_v<T>);
++        const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
++        data->insert(data->end(), bytes, bytes + sizeof(value));
++    }
++
++    Type type_;
++    uint16_t transaction_;
++    uint16_t id_;
++    std::vector<uint8_t> elements_;
++};
++
++}  // namespace aidl::android::hardware::gnss
+diff --git a/gnss/android.hardware.gnss-service.qmi-loc.rc b/gnss/android.hardware.gnss-service.qmi-loc.rc
+new file mode 100644
+index 0000000..576c462
+--- /dev/null
++++ b/gnss/android.hardware.gnss-service.qmi-loc.rc
+@@ -0,0 +1,4 @@
++service vendor.gnss-qmi-loc /vendor/bin/hw/android.hardware.gnss-service.qmi-loc
++    class hal
++    user gps
++    group gps
+diff --git a/gnss/android.hardware.gnss-service.qmi-loc.xml b/gnss/android.hardware.gnss-service.qmi-loc.xml
+new file mode 100644
+index 0000000..55b2502
+--- /dev/null
++++ b/gnss/android.hardware.gnss-service.qmi-loc.xml
+@@ -0,0 +1,7 @@
++<manifest version="1.0" type="device">
++    <hal format="aidl">
++        <name>android.hardware.gnss</name>
++        <version>4</version>
++        <fqname>IGnss/default</fqname>
++    </hal>
++</manifest>
+diff --git a/gnss/main.cpp b/gnss/main.cpp
+new file mode 100644
+index 0000000..6508847
+--- /dev/null
++++ b/gnss/main.cpp
+@@ -0,0 +1,23 @@
++//
++// SPDX-FileCopyrightText: The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++#include <string>
++
++#include <android-base/logging.h>
++#include <android/binder_manager.h>
++#include <android/binder_process.h>
++
++#include "Gnss.h"
++
++using ::aidl::android::hardware::gnss::Gnss;
++
++int main() {
++    const auto gnss = ndk::SharedRefBase::make<Gnss>();
++    const std::string instance = std::string(Gnss::descriptor) + "/default";
++    CHECK_EQ(AServiceManager_addService(gnss->asBinder().get(), instance.c_str()), STATUS_OK);
++    ABinderProcess_setThreadPoolMaxThreadCount(1);
++    ABinderProcess_startThreadPool();
++    gnss->Run();
++}
+diff --git a/gnss/tests/LocReportsTest.cpp b/gnss/tests/LocReportsTest.cpp
+new file mode 100644
+index 0000000..4fc875f
+--- /dev/null
++++ b/gnss/tests/LocReportsTest.cpp
+@@ -0,0 +1,139 @@
++//
++// SPDX-FileCopyrightText: The LineageOS Project
++// SPDX-License-Identifier: Apache-2.0
++//
++
++#include <gtest/gtest.h>
++
++#include "LocReports.h"
++
++namespace aidl::android::hardware::gnss {
++
++namespace {
++
++using GnssSvFlags = IGnssCallback::GnssSvFlags;
++
++QmiMessage Indication(const std::vector<uint8_t>& elements) {
++    std::vector<uint8_t> data = {4, 0, 0, 0x24, 0};
++    data.push_back(elements.size() & 0xff);
++    data.push_back(elements.size() >> 8);
++    data.insert(data.end(), elements.begin(), elements.end());
++    return *QmiMessage::Parse(data.data(), data.size());
++}
++
++template <typename T>
++void Append(std::vector<uint8_t>* data, T value) {
++    const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
++    data->insert(data->end(), bytes, bytes + sizeof(value));
++}
++
++void AppendSatellite(std::vector<uint8_t>* data, uint32_t valid, uint32_t system, uint16_t id) {
++    Append<uint32_t>(data, valid);
++    Append<uint32_t>(data, system);
++    Append<uint16_t>(data, id);
++    Append<uint8_t>(data, 1);
++    Append<uint32_t>(data, 2);
++    Append<uint8_t>(data, 3);
++    Append<float>(data, 45);
++    Append<float>(data, 180);
++    Append<float>(data, 33);
++}
++
++}  // namespace
++
++TEST(QmiMessageTest, RoundTrip) {
++    QmiMessage message(QmiMessage::Type::kRequest, 0x1234, 0x0022);
++    message.Add<uint8_t>(0x01, 7).Add<uint32_t>(0x10, 0xdeadbeef);
++    const auto data = message.Serialize();
++    EXPECT_EQ(data, (std::vector<uint8_t>{0, 0x34, 0x12, 0x22, 0, 11, 0, 1, 1, 0, 7, 0x10, 4, 0,
++                                          0xef, 0xbe, 0xad, 0xde}));
++    const auto parsed = QmiMessage::Parse(data.data(), data.size());
++    ASSERT_TRUE(parsed.has_value());
++    EXPECT_EQ(parsed->id(), 0x0022);
++    EXPECT_EQ(parsed->Get<uint8_t>(0x01), 7);
++    EXPECT_EQ(parsed->Get<uint32_t>(0x10), 0xdeadbeef);
++    // Another size, or not there.
++    EXPECT_FALSE(parsed->Get<uint16_t>(0x10).has_value());
++    EXPECT_FALSE(parsed->Get<uint8_t>(0x11).has_value());
++}
++
++TEST(QmiMessageTest, RejectsTruncated) {
++    const auto data =
++            QmiMessage(QmiMessage::Type::kIndication, 0, 1).Add<uint32_t>(0x10, 1).Serialize();
++    for (size_t size = 0; size < data.size(); ++size) {
++        EXPECT_FALSE(QmiMessage::Parse(data.data(), size).has_value()) << size;
++    }
++    // An element longer than the message.
++    auto broken = data;
++    broken[8] = 5;
++    EXPECT_FALSE(QmiMessage::Parse(broken.data(), broken.size()).has_value());
++}
++
++TEST(LocReportsTest, Position) {
++    QmiMessage report(QmiMessage::Type::kIndication, 0, 0x24);
++    report.Add<uint32_t>(0x01, 0)
++            .Add<double>(0x10, 12.5)
++            .Add<double>(0x11, -34.25)
++            .Add<float>(0x12, 10)
++            .Add<uint8_t>(0x16, 68)
++            .Add<float>(0x1a, 100)
++            .Add<uint64_t>(0x25, 1'700'000'000'000);
++    const auto location = ParsePosition(report);
++    ASSERT_TRUE(location.has_value());
++    EXPECT_EQ(location->gnssLocationFlags, GnssLocation::HAS_LAT_LONG |
++                                                   GnssLocation::HAS_HORIZONTAL_ACCURACY |
++                                                   GnssLocation::HAS_ALTITUDE);
++    EXPECT_EQ(location->latitudeDegrees, 12.5);
++    EXPECT_EQ(location->longitudeDegrees, -34.25);
++    EXPECT_NEAR(location->horizontalAccuracyMeters, 10, 1e-6);
++    EXPECT_EQ(location->altitudeMeters, 100);
++    EXPECT_EQ(location->timestampMillis, 1'700'000'000'000);
++}
++
++TEST(LocReportsTest, NoFix) {
++    // Still in progress, and one without a position.
++    EXPECT_FALSE(ParsePosition(QmiMessage(QmiMessage::Type::kIndication, 0, 0x24)
++                                       .Add<uint32_t>(0x01, 1)
++                                       .Add<double>(0x10, 1)
++                                       .Add<double>(0x11, 1))
++                         .has_value());
++    EXPECT_FALSE(ParsePosition(
++                         QmiMessage(QmiMessage::Type::kIndication, 0, 0x24).Add<uint32_t>(0x01, 0))
++                         .has_value());
++}
++
++TEST(LocReportsTest, SatellitesUsed) {
++    EXPECT_EQ(ParseSatellitesUsed(Indication({0x2c, 5, 0, 2, 5, 0, 66, 0})),
++              (std::set<uint16_t>{5, 66}));
++    // The count is larger than the list.
++    EXPECT_EQ(ParseSatellitesUsed(Indication({0x2c, 3, 0, 9, 5, 0})), (std::set<uint16_t>{5}));
++}
++
++TEST(LocReportsTest, Satellites) {
++    std::vector<uint8_t> list = {4};
++    AppendSatellite(&list, 0xff, 1, 5);
++    AppendSatellite(&list, 0x03, 5, 66);
++    // GLONASS without a known number, and an unknown system.
++    AppendSatellite(&list, 0xff, 5, 255);
++    AppendSatellite(&list, 0xff, 9, 1);
++    std::vector<uint8_t> elements = {0x10};
++    Append<uint16_t>(&elements, list.size());
++    elements.insert(elements.end(), list.begin(), list.end());
++
++    const auto satellites = ParseSatellites(Indication(elements), {5});
++    ASSERT_EQ(satellites.size(), 2u);
++    EXPECT_EQ(satellites[0].svid, 5);
++    EXPECT_EQ(satellites[0].constellation, GnssConstellationType::GPS);
++    EXPECT_EQ(satellites[0].cN0Dbhz, 33);
++    EXPECT_EQ(satellites[0].elevationDegrees, 45);
++    EXPECT_EQ(satellites[0].azimuthDegrees, 180);
++    EXPECT_EQ(satellites[0].svFlag, static_cast<int>(GnssSvFlags::HAS_EPHEMERIS_DATA) |
++                                            static_cast<int>(GnssSvFlags::HAS_ALMANAC_DATA) |
++                                            static_cast<int>(GnssSvFlags::USED_IN_FIX));
++    EXPECT_EQ(satellites[1].svid, 2);
++    EXPECT_EQ(satellites[1].constellation, GnssConstellationType::GLONASS);
++    EXPECT_EQ(satellites[1].cN0Dbhz, 0);
++    EXPECT_EQ(satellites[1].svFlag, static_cast<int>(GnssSvFlags::NONE));
++}
++
++}  // namespace aidl::android::hardware::gnss

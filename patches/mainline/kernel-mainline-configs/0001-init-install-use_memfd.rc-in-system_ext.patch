@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anil Kumal <kumalanil34@gmail.com>
+Date: Wed, 30 Dec 2026 03:28:29 +0545
+Subject: [PATCH] init: install use_memfd.rc in system_ext
+
+vendor_init may not set sys.use_memfd, init may.
+
+Assisted-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ init/Android.bp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/init/Android.bp b/init/Android.bp
+index 0f5f650..ac4b5f0 100644
+--- a/init/Android.bp
++++ b/init/Android.bp
+@@ -7,5 +7,6 @@ prebuilt_etc {
+     name: "use_memfd.rc",
+     src: "use_memfd.rc",
+     sub_dir: "init",
+-    vendor: true,
++    // init may set sys.use_memfd, vendor_init may not
++    system_ext_specific: true,
+ }

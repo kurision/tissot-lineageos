@@ -1,0 +1,5 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) buffer B{uint d[];};
+layout(push_constant) uniform P{uint n; uint base;};
+void main(){ uint i=gl_GlobalInvocationID.x; vec4 a=vec4(i)*1e-6, b=a+0.5; for(uint k=0u;k<n;k++){ a=a*b+0.25; b=b*a+0.125; a=a*b+0.25; b=b*a+0.125; a=a*b+0.25; b=b*a+0.125; a=a*b+0.25; b=b*a+0.125; a=fract(a); b=fract(b);} d[i]+=floatBitsToUint(dot(a,b))|1u; }

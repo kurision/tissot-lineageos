@@ -62,7 +62,9 @@ if ! flock -n 9; then
 fi
 
 run_scoped() {
-    systemd-run --user --scope --slice="$BUILD_SLICE" -- "$@"
+    # The limit belongs here: one set around this script does not reach the scope.
+    systemd-run --user --scope --slice="$BUILD_SLICE" \
+        -p MemoryHigh="${BUILD_MEMORY_HIGH:-9G}" -- "$@"
 }
 
 build_kernel() {

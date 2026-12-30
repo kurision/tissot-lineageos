@@ -104,6 +104,7 @@ state setup and not into drawing.
 | ModemManager doesn't start with SELinux enforcing | GLib ignores the D-Bus address in services that init starts. | [Look in `/data/vendor`](../patches/mainline/external-mainline-hw-deps-glib/0001-glib-look-for-the-D-Bus-system-bus-in-data-vendor.patch). |
 | Turning the screen on waits 100 ms | The display driver flushed pipes that were already off. | Don't flush them on disable. |
 | CPU steps above 2.1 GHz do nothing | The CPU stays at 2112 MHz whatever is asked, only at a higher voltage. | Replace them by one 2112 MHz step. |
+| More saturation washes the screen colours out | The display driver dropped the sign of negative matrix values and swapped rows and columns. | Two [posted patches](https://www.mail-archive.com/freedreno@lists.freedesktop.org/msg49938.html) by Jialin Yang. |
 | No log after a crash | The phone stopped on a panic, and the log was lost. | Restart after a panic and keep the log in RAM. |
 
 ## Source code
@@ -189,6 +190,7 @@ Much of this builds on the work of others:
   Chris Paslawski and others: most of the Adreno 506 fixes in Mesa, compressed
   buffers, the graphics memory leak, display bandwidth fixes, the eMMC command
   queue and several frameworks changes.
+- Jialin Yang: the colour matrix fixes in the display driver.
 - hiru and duckyduckg: Vulkan for Adreno 5xx.
 - [isilweo](https://github.com/isilweo/thinksmart-view-mainline): fixes for the
   video encoder.
